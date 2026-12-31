@@ -1,0 +1,794 @@
+/// Unit tests for SoundFont 2.01 / 2.04 RIFF `sfbk` framing, `INFO` metadata sub-chunks,
+/// all 9 Hydra (`pdta`) record codecs, all 60+1 `GeneratorType` operators, `ModulatorSource`
+/// bitfields, `SampleLink` flags, 16-bit `smpl` + 24-bit `sm24` PCM decoding, and strict
+/// validation of terminals (`EOP`/`EOI`/`EOS`), monotonicity, and sample bounds.
+namespace soundfont_sf2
+
+priv fn make_sample_bank() -> Vec<u8> fails { Sf2Error } {
+    let w: Sf2Writer = Sf2Writer.new("Test Piano Bank")
+    w.set_sound_engine("EMU8000")
+    w.set_rom_name("GMROM1")
+    w.set_rom_version(SoundFontVersion { major: 1u16, minor: 2u16 })
+    w.set_creation_date("2026-12-31")
+    w.set_engineers("Sound Designer")
+    w.set_product("Blood Synth")
+    w.set_copyright("MIT License")
+    w.set_comments("Unit test bank with odd-length comment!")
+    w.set_software("soundfont_sf2 v0.1.0")
+
+    let pcm_l: [i16; 8] = [0i16, 1000i16, 2000i16, 3000i16, 2000i16, 1000i16, -1000i16, -2000i16]
+    let pcm_r: [i16; 8] = [0i16, -1000i16, -2000i16, -3000i16, -2000i16, -1000i16, 1000i16, 2000i16]
+    let s0: u16 = w.add_sample("PianoL", pcm_l, 1u32, 6u32, 44100u32, 60u8, -5i8, 1u16, .Left)?
+    let s1: u16 = w.add_sample("PianoR", pcm_r, 1u32, 6u32, 44100u32, 60u8, 5i8, 0u16, .Right)?
+
+    let i0: u16 = w.add_instrument("GrandPiano")?
+    w.add_instrument_global_zone(
+        i0,
+        [
+            Generator.i16(.InitialFilterFc, 9600i16),
+            Generator.i16(.AttackVolEnv, -8000i16),
+            Generator.i16(.ReleaseVolEnv, -1200i16),
+        ],
+        [default_mod_vel_to_filter()],
+    )?
+    w.add_instrument_zone(
+        i0,
+        s0,
+        [
+            Generator.key_range(21u8, 108u8),
+            Generator.vel_range(1u8, 127u8),
+            Generator.i16(.Pan, -500i16),
+            Generator.i16(.SampleModes, 1i16),
+        ],
+        [default_mod_cc1_to_vibrato()],
+    )?
+    w.add_instrument_zone(
+        i0,
+        s1,
+        [
+            Generator.key_range(21u8, 108u8),
+            Generator.vel_range(1u8, 127u8),
+            Generator.i16(.Pan, 500i16),
+            Generator.i16(.SampleModes, 1i16),
+        ],
+        [],
+    )?
+
+    let p0: u16 = w.add_preset_with_meta("Concert Grand", 0u16, 0u16, 10u32, 20u32, 30u32)?
+    w.add_preset_global_zone(
+        p0,
+        [Generator.i16(.ReverbEffectsSend, 250i16)],
+        [default_mod_cc10_to_pan()],
+    )?
+    w.add_preset_zone(
+        p0,
+        i0,
+        [
+            Generator.key_range(0u8, 127u8),
+            Generator.vel_range(1u8, 127u8),
+            Generator.i16(.InitialFilterFc, 400i16),
+        ],
+        [],
+    )?
+
+    w.finish()?
+}
+
+priv fn find_subchunk_offset(buf: [u8], fourcc: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = buf.len()
+    while i + 8u64 <= n {
+        if load_fourcc(buf, i) == fourcc {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "riff_sfbk_framing_and_all_slices" {
+    let raw: Vec<u8> = make_sample_bank()?
+    let v: Sf2View = Sf2View.parse(raw.view_of())?
+
+    assert v.version == SoundFontVersion.v201()
+    assert v.riff_size.to_u64() + 8u64 == raw.len()
+    assert v.has_smpl()
+    assert !v.has_sm24()
+    assert !v.has_valid_sm24()
+    // 2 samples * (8 points + 46 zeros) = 108 points = 216 bytes
+    assert v.sample_point_count() == 108u32
+    assert v.smpl_len() == 216u32
+    assert v.smpl_bytes().len() == 216u64
+
+    assert v.preset_count() == 1u32
+    assert v.instrument_count() == 1u32
+    assert v.sample_count() == 2u32
+    assert v.preset_bag_count() == 2u32
+    assert v.instrument_bag_count() == 3u32
+    assert v.phdr_bytes().len() == 2u64 * 38u64
+    assert v.pbag_bytes().len() == 3u64 * 4u64
+    assert v.inst_bytes().len() == 2u64 * 22u64
+    assert v.ibag_bytes().len() == 4u64 * 4u64
+    assert v.shdr_bytes().len() == 3u64 * 46u64
+}
+
+test "riff_rejects_bad_magic_form_truncation_and_unknown_chunks" {
+    // Empty and short buffers
+    let r0: Result<Sf2View, Sf2Error> = try { Sf2View.parse([])? }
+    assert r0 is .Err(.Truncated { .. })
+
+    let r1: Result<Sf2View, Sf2Error> = try { Sf2View.parse([0x52u8, 0x49u8, 0x46u8, 0x46u8])? }
+    assert r1 is .Err(.Truncated { .. })
+
+    // Bad RIFF magic
+    let bad_magic: Vec<u8> = make_sample_bank()?
+    bad_magic[0u64] = 0x58u8 // "XIFF"
+    let r2: Result<Sf2View, Sf2Error> = try { Sf2View.parse(bad_magic.view_of())? }
+    assert r2 is .Err(.InvalidRiffMagic { .. })
+
+    // Bad RIFF form ("WAVE" instead of "sfbk")
+    let bad_form: Vec<u8> = make_sample_bank()?
+    bad_form[8u64] = 0x57u8
+    let r3: Result<Sf2View, Sf2Error> = try { Sf2View.parse(bad_form.view_of())? }
+    assert r3 is .Err(.InvalidRiffForm { .. })
+
+    // Truncated RIFF body
+    let valid: Vec<u8> = make_sample_bank()?
+    let r4: Result<Sf2View, Sf2Error> = try { Sf2View.parse(valid.view_of()[0u64..valid.len() - 10u64])? }
+    assert r4 is .Err(.Truncated { .. })
+
+    // Unknown chunk inside RIFF(sfbk): rejected in strict mode, tolerated in lenient mode
+    let ext: std.bytes.Bytes = std.bytes.Bytes.new()
+    let base: Vec<u8> = make_sample_bank()?
+    let new_riff_size: u32 = load_u32_le(base.view_of(), 4u64) + 12u32
+    ext.push_bytes(base.view_of()[0u64..4u64])
+    ext.push_u32_le(new_riff_size)
+    ext.push_bytes(base.view_of()[8u64..base.len()])
+    // Append unknown chunk "JUNK" of length 3 (+ 1 pad byte = 12 total bytes)
+    ext.push_byte(0x4Au8)
+    ext.push_byte(0x55u8)
+    ext.push_byte(0x4Eu8)
+    ext.push_byte(0x4Bu8)
+    ext.push_u32_le(3u32)
+    ext.push_byte(1u8)
+    ext.push_byte(2u8)
+    ext.push_byte(3u8)
+    ext.push_byte(0u8)
+
+    let r5: Result<Sf2View, Sf2Error> = try { Sf2View.parse(ext.view_of())? }
+    assert r5 is .Err(.UnexpectedChunk { .. })
+
+    let v_lenient: Sf2View = Sf2View.parse_lenient(ext.view_of())?
+    assert v_lenient.preset_count() == 1u32
+}
+
+test "info_all_11_subchunks_and_odd_alignment" {
+    let raw: Vec<u8> = make_sample_bank()?
+    let v: Sf2View = Sf2View.parse(raw.view_of())?
+    let info: InfoView = v.info()?
+
+    assert info.version == SoundFontVersion.v201()
+    assert bytes_eq(info.sound_engine(), std.bytes.of_str("EMU8000").view_of())
+    assert bytes_eq(info.bank_name(), std.bytes.of_str("Test Piano Bank").view_of())
+    assert info.has_sound_engine()
+    assert info.has_bank_name()
+
+    let .Some(rom) = info.rom_name() else { assert false; return }
+    assert bytes_eq(rom, std.bytes.of_str("GMROM1").view_of())
+    assert info.rom_version == .Some(SoundFontVersion { major: 1u16, minor: 2u16 })
+
+    let owned: Info = info.to_owned()
+    assert owned.bank_name == "Test Piano Bank"
+    assert owned.sound_engine == "EMU8000"
+    assert owned.rom_name == .Some("GMROM1")
+    assert owned.creation_date == .Some("2026-12-31")
+    assert owned.engineers == .Some("Sound Designer")
+    assert owned.product == .Some("Blood Synth")
+    assert owned.copyright == .Some("MIT License")
+    assert owned.comments == .Some("Unit test bank with odd-length comment!")
+    assert owned.software == .Some("soundfont_sf2 v0.1.0")
+}
+
+test "info_odd_sized_chunk_padding_and_missing_ifil" {
+    // Manually construct an INFO payload with odd-sized INAM (3 bytes + 1 pad byte) + ifil
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // ifil (4 bytes)
+    b.push_str("ifil")
+    b.push_u32_le(4u32)
+    b.push_u16_le(2u16)
+    b.push_u16_le(4u16)
+    // INAM (odd size 3: "Ab\0", followed by 1 RIFF pad byte 0x00)
+    b.push_str("INAM")
+    b.push_u32_le(3u32)
+    b.push_byte(0x41u8)
+    b.push_byte(0x62u8)
+    b.push_byte(0x00u8)
+    b.push_byte(0x00u8)
+    // ISFT (4 bytes: "OK\0\0")
+    b.push_str("ISFT")
+    b.push_u32_le(4u32)
+    b.push_byte(0x4Fu8)
+    b.push_byte(0x4Bu8)
+    b.push_byte(0x00u8)
+    b.push_byte(0x00u8)
+
+    let info: InfoView = InfoView.parse(b.view_of(), 0u64, true)?
+    assert info.version == SoundFontVersion.v204()
+    assert bytes_eq(info.bank_name(), [0x41u8, 0x62u8])
+    let .Some(sw) = info.software() else { assert false; return }
+    assert bytes_eq(sw, [0x4Fu8, 0x4Bu8])
+    assert !info.has_sound_engine()
+    assert info.sound_engine().len() == 0u64
+
+    // Missing ifil must fail with MissingVersionChunk
+    let no_ifil: std.bytes.Bytes = std.bytes.Bytes.new()
+    no_ifil.push_str("INAM")
+    no_ifil.push_u32_le(4u32)
+    no_ifil.push_str("Hi\0\0")
+    let err_missing: Result<InfoView, Sf2Error> = try { InfoView.parse(no_ifil.view_of(), 0u64, true)? }
+    assert err_missing is .Err(.MissingVersionChunk)
+
+    // Invalid ifil size != 4 must fail
+    let bad_ifil: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_ifil.push_str("ifil")
+    bad_ifil.push_u32_le(2u32)
+    bad_ifil.push_u16_le(2u16)
+    let err_sz: Result<InfoView, Sf2Error> = try { InfoView.parse(bad_ifil.view_of(), 0u64, true)? }
+    assert err_sz is .Err(.InvalidVersionChunkSize { size: 2u32 })
+}
+
+test "all_60_generator_types_roundtrip_and_defaults" {
+    let i: u16 = 0u16
+    while i <= 60u16 {
+        let gt: GeneratorType = GeneratorType.from_raw(i)
+        assert gt.is_known()
+        assert gt.to_raw() == i
+        i += 1u16
+    }
+
+    let unk: GeneratorType = GeneratorType.from_raw(99u16)
+    assert !unk.is_known()
+    assert unk.to_raw() == 99u16
+    assert !unk.is_additive_at_preset()
+
+    // Verify SF2 §8.1.3 default values
+    assert GeneratorType.InitialFilterFc.default_value() == 13500i32
+    assert GeneratorType.AttackVolEnv.default_value() == -12000i32
+    assert GeneratorType.ReleaseVolEnv.default_value() == -12000i32
+    assert GeneratorType.DelayModLfo.default_value() == -12000i32
+    assert GeneratorType.DelayVibLfo.default_value() == -12000i32
+    assert GeneratorType.Keynum.default_value() == -1i32
+    assert GeneratorType.Velocity.default_value() == -1i32
+    assert GeneratorType.OverridingRootKey.default_value() == -1i32
+    assert GeneratorType.ScaleTuning.default_value() == 100i32
+    assert GeneratorType.Pan.default_value() == 0i32
+    assert GeneratorType.InitialAttenuation.default_value() == 0i32
+
+    // Verify GeneratorAmount interpretation by operator
+    let a_kr: GeneratorAmount = GeneratorAmount.from_raw(.KeyRange, 36u8, 84u8)
+    assert a_kr == .Range { lo: 36u8, hi: 84u8 }
+    assert a_kr.to_raw_u16() == (36u16 | (84u16 << 8u16))
+
+    let a_vr: GeneratorAmount = GeneratorAmount.from_raw(.VelRange, 10u8, 127u8)
+    assert a_vr == .Range { lo: 10u8, hi: 127u8 }
+
+    let a_inst: GeneratorAmount = GeneratorAmount.from_raw(.Instrument, 0x34u8, 0x12u8)
+    assert a_inst == .U16 { value: 0x1234u16 }
+    assert a_inst.to_raw_u16() == 0x1234u16
+
+    let a_sid: GeneratorAmount = GeneratorAmount.from_raw(.SampleId, 0x05u8, 0x00u8)
+    assert a_sid == .U16 { value: 5u16 }
+
+    // Signed negative i16 (-2400 = 0xF6A0)
+    let a_fc: GeneratorAmount = GeneratorAmount.from_raw(.InitialFilterFc, 0xA0u8, 0xF6u8)
+    assert a_fc == .I16 { value: -2400i16 }
+    assert a_fc.to_raw_u16() == 0xF6A0u16
+}
+
+test "modulator_source_bitfields_transform_and_defaults" {
+    // General controller: NoteOnVelocity(2), Negative(bit 8), Unipolar(0), Concave(type 1 << 10)
+    let raw_v2a: u16 = 2u16 | 0x0100u16 | (1u16 << 10u16)
+    let ms1: ModulatorSource = ModulatorSource.from_raw(raw_v2a)
+    assert ms1.index == 2u8
+    assert !ms1.is_cc()
+    assert ms1.palette == .General { palette: .NoteOnVelocity }
+    assert ms1.direction == .Negative
+    assert ms1.polarity == .Unipolar
+    assert ms1.source_type == .Concave
+    assert ms1.to_raw() == raw_v2a
+
+    // MIDI CC 10 (Pan), Positive, Bipolar(bit 9), Switch(type 3 << 10)
+    let raw_cc10: u16 = 10u16 | 0x0080u16 | 0x0200u16 | (3u16 << 10u16)
+    let ms2: ModulatorSource = ModulatorSource.from_raw(raw_cc10)
+    assert ms2.index == 10u8
+    assert ms2.is_cc()
+    assert ms2.palette == .Midi { cc: 10u8 }
+    assert ms2.direction == .Positive
+    assert ms2.polarity == .Bipolar
+    assert ms2.source_type == .Switch
+    assert ms2.to_raw() == raw_cc10
+
+    // General Link (127), Convex (type 2 << 10)
+    let raw_link: u16 = 127u16 | (2u16 << 10u16)
+    let ms3: ModulatorSource = ModulatorSource.from_raw(raw_link)
+    assert ms3.palette == .General { palette: .Link }
+    assert ms3.source_type == .Convex
+    assert ms3.to_raw() == raw_link
+
+    // ModulatorTransform
+    assert ModulatorTransform.from_raw(0u16)? == .Linear
+    assert ModulatorTransform.from_raw(2u16)? == .Absolute
+    let bad_tr: Result<ModulatorTransform, Sf2Error> = try { ModulatorTransform.from_raw(1u16)? }
+    assert bad_tr is .Err(.UnknownModulatorTransform { raw: 1u16 })
+
+    // Default modulators round-trip wire encoding
+    let dm1: Modulator = default_mod_vel_to_attenuation()
+    assert dm1.dest_oper == .InitialAttenuation && dm1.amount == 960i16
+    assert dm1.src_oper.to_raw() == 0x0502u16
+    let dm5: Modulator = default_mod_cc10_to_pan()
+    assert dm5.dest_oper == .Pan && dm5.amount == 500i16
+    assert dm5.src_oper.is_cc() && dm5.src_oper.polarity == .Bipolar
+}
+
+test "sample_link_all_variants_and_helpers" {
+    let codes: [u16; 13] = [
+        0u16, 1u16, 2u16, 4u16, 8u16,
+        0x8001u16, 0x8002u16, 0x8004u16, 0x8008u16,
+        0x0011u16, 0x0012u16, 0x0014u16, 0x0018u16,
+    ]
+    let i: u64 = 0u64
+    while i < 13u64 {
+        let sl: SampleLink = SampleLink.from_raw(codes[i])?
+        assert sl.to_raw() == codes[i]
+        i += 1u64
+    }
+    assert SampleLink.Mono.is_mono() && !SampleLink.Mono.is_rom()
+    assert SampleLink.RomLeft.is_left() && SampleLink.RomLeft.is_rom()
+    assert SampleLink.VorbisRight.is_right() && SampleLink.VorbisRight.is_vorbis()
+    assert SampleLink.Linked.is_linked() && !SampleLink.Linked.is_vorbis()
+
+    let bad: Result<SampleLink, Sf2Error> = try { SampleLink.from_raw(3u16)? }
+    assert bad is .Err(.UnknownSampleType { raw: 3u16 })
+}
+
+test "hydra_iterators_preset_instrument_sample_and_pcm16" {
+    let raw: Vec<u8> = make_sample_bank()?
+    let v: Sf2View = Sf2View.parse(raw.view_of())?
+
+    // PresetIter
+    let pit: PresetIter = v.presets()
+    assert pit.remaining() == 1u32
+    let .Some(ph) = pit.next() else { assert false; return }
+    assert pit.next().is_none()
+    assert bytes_eq(ph.name, std.bytes.of_str("Concert Grand").view_of())
+    assert ph.bank == 0u16 && ph.preset == 0u16
+    assert ph.library == 10u32 && ph.genre == 20u32 && ph.morphology == 30u32
+    assert ph.zone_count() == 2u32
+
+    // Preset ZoneIter -> global zone + local zone
+    let pzit: ZoneIter = v.preset_zones(ph.index)
+    let .Some(pz0) = pzit.next() else { assert false; return }
+    assert pz0.is_global()
+    assert pz0.gen_count() == 1u32 && pz0.mod_count() == 1u32
+    let pmit: ModulatorIter = pz0.modulators()
+    let .Some(pm0) = pmit.next() else { assert false; return }
+    assert pm0 == default_mod_cc10_to_pan()
+
+    let .Some(pz1) = pzit.next() else { assert false; return }
+    assert !pz1.is_global()
+    assert pz1.instrument_id() == .Some(0u16)
+    assert pz1.key_range() == .Some(GeneratorRange { lo: 0u8, hi: 127u8 })
+    assert pzit.next().is_none()
+
+    // InstrumentIter
+    let iit: InstrumentIter = v.instruments()
+    let .Some(ih) = iit.next() else { assert false; return }
+    assert bytes_eq(ih.name, std.bytes.of_str("GrandPiano").view_of())
+    assert ih.zone_count() == 3u32
+
+    // SampleHeaderIter + SamplePcmIter 16-bit
+    let sit: SampleHeaderIter = v.sample_headers()
+    let .Some(sh0) = sit.next() else { assert false; return }
+    assert bytes_eq(sh0.name, std.bytes.of_str("PianoL").view_of())
+    assert sh0.start == 0u32 && sh0.end == 8u32 && sh0.start_loop == 1u32 && sh0.end_loop == 6u32
+    assert sh0.sample_rate == 44100u32 && sh0.original_pitch == 60u8 && sh0.pitch_correction == -5i8
+    assert sh0.sample_link == 1u16 && sh0.sample_type == .Left
+
+    let pcm0: SamplePcmIter = v.sample_pcm(sh0)
+    assert !pcm0.is_24bit()
+    assert pcm0.remaining() == 8u32
+    assert pcm0.next() == .Some(0i16)
+    assert pcm0.next() == .Some(1000i16)
+    assert pcm0.next() == .Some(2000i16)
+    assert pcm0.next() == .Some(3000i16)
+    assert pcm0.next() == .Some(2000i16)
+    assert pcm0.next() == .Some(1000i16)
+    assert pcm0.next() == .Some(-1000i16)
+    assert pcm0.next() == .Some(-2000i16)
+    assert pcm0.next().is_none()
+
+    let .Some(sh1) = sit.next() else { assert false; return }
+    assert sh1.start == 54u32 && sh1.end == 62u32 // 8 + 46 zeros
+    assert sh1.sample_type == .Right && sh1.sample_link == 0u16
+    assert sit.next().is_none()
+}
+
+test "sm24_24bit_pcm_decoding_odd_length_and_version_gating" {
+    // SF2.04 with odd number of sample points (5 + 46 = 51 points -> odd sm24 length 51 + 1 RIFF pad)
+    let w: Sf2Writer = Sf2Writer.new_v204("HD 24-bit Bank")
+    let hi: [i16; 5] = [0i16, 1i16, 32767i16, -1i16, -32768i16]
+    let lo: [u8; 5] = [0x01u8, 0x7Fu8, 0xFFu8, 0xFFu8, 0x00u8]
+    let sid: u16 = w.add_sample_24("HiRes", hi, lo, 0u32, 5u32, 48000u32, 60u8, 0i8, 0u16, .Mono)?
+    let iid: u16 = w.add_instrument("HiResInst")?
+    w.add_instrument_zone(iid, sid, [], [])?
+    let pid: u16 = w.add_preset("HiResPreset", 0u16, 0u16)?
+    w.add_preset_zone(pid, iid, [], [])?
+    let raw: Vec<u8> = w.finish()?
+
+    let v: Sf2View = Sf2View.parse(raw.view_of())?
+    assert v.version == SoundFontVersion.v204()
+    assert v.has_smpl() && v.has_sm24() && v.has_valid_sm24()
+    assert v.sample_point_count() == 51u32
+    assert v.sm24_len() == 51u32
+
+    let .Some(sh) = v.sample_header_at(0u32) else { assert false; return }
+    let pcm: SamplePcmIter = v.sample_pcm(sh)
+    assert pcm.is_24bit()
+    // (0 << 8) | 0x01 = 1
+    assert pcm.next_i24() == .Some(1i32)
+    // (1 << 8) | 0x7F = 383
+    assert pcm.next_i24() == .Some(383i32)
+    // (32767 << 8) | 0xFF = 8388607 (i24::MAX)
+    assert pcm.next_i24() == .Some(8388607i32)
+    // (-1 << 8) | 0xFF = -256 | 255 = -1
+    assert pcm.next_i24() == .Some(-1i32)
+    // (-32768 << 8) | 0x00 = -8388608 (i24::MIN)
+    assert pcm.next_i24() == .Some(-8388608i32)
+    assert pcm.next_i24().is_none()
+
+    // Per SF2.04 §6.2: if ifil < 2.04, sm24 MUST be ignored (has_valid_sm24 == false)
+    let downgraded: Vec<u8> = raw.clone()
+    let .Some(ifil_off) = find_subchunk_offset(downgraded.view_of(), FOURCC_IFIL) else {
+        assert false
+        return
+    }
+    // Change minor version from 4 to 1 -> v2.01
+    downgraded[ifil_off + 10u64] = 1u8
+    let v_old: Sf2View = Sf2View.parse(downgraded.view_of())?
+    assert v_old.has_sm24()
+    assert !v_old.has_valid_sm24()
+    assert v_old.sm24_bytes().len() == 0u64
+    let .Some(sh_old) = v_old.sample_header_at(0u32) else { assert false; return }
+    let pcm_old: SamplePcmIter = v_old.sample_pcm(sh_old)
+    assert !pcm_old.is_24bit()
+    // LSB falls back to 0 when sm24 is inactive
+    assert pcm_old.next_i24() == .Some(0i32)
+    assert pcm_old.next_i24() == .Some(256i32)
+}
+
+test "validation_rejects_bad_terminals_eop_eoi_eos" {
+    let base: Vec<u8> = make_sample_bank()?
+
+    // Corrupt EOP terminal name -> "XXX"
+    let bad_eop: Vec<u8> = base.clone()
+    let .Some(phdr_off) = find_subchunk_offset(bad_eop.view_of(), FOURCC_PHDR) else { assert false; return }
+    let phdr_len: u64 = load_u32_le(bad_eop.view_of(), phdr_off + 4u64).to_u64()
+    let last_p: u64 = phdr_off + 8u64 + phdr_len - 38u64
+    bad_eop[last_p] = 0x58u8
+    let r_eop: Result<Sf2View, Sf2Error> = try { Sf2View.parse(bad_eop.view_of())? }
+    assert r_eop is .Err(.InvalidTerminalName { subchunk: .Phdr })
+    // Lenient mode allows non-standard terminal names
+    let _ = Sf2View.parse_lenient(bad_eop.view_of())?
+
+    // Corrupt EOI terminal name
+    let bad_eoi: Vec<u8> = base.clone()
+    let .Some(inst_off) = find_subchunk_offset(bad_eoi.view_of(), FOURCC_INST) else { assert false; return }
+    let inst_len: u64 = load_u32_le(bad_eoi.view_of(), inst_off + 4u64).to_u64()
+    let last_i: u64 = inst_off + 8u64 + inst_len - 22u64
+    bad_eoi[last_i] = 0x58u8
+    let r_eoi: Result<Sf2View, Sf2Error> = try { Sf2View.parse(bad_eoi.view_of())? }
+    assert r_eoi is .Err(.InvalidTerminalName { subchunk: .Inst })
+
+    // Corrupt EOS terminal name
+    let bad_eos: Vec<u8> = base.clone()
+    let .Some(shdr_off) = find_subchunk_offset(bad_eos.view_of(), FOURCC_SHDR) else { assert false; return }
+    let shdr_len: u64 = load_u32_le(bad_eos.view_of(), shdr_off + 4u64).to_u64()
+    let last_s: u64 = shdr_off + 8u64 + shdr_len - 46u64
+    bad_eos[last_s] = 0x58u8
+    let r_eos: Result<Sf2View, Sf2Error> = try { Sf2View.parse(bad_eos.view_of())? }
+    assert r_eos is .Err(.InvalidTerminalName { subchunk: .Shdr })
+}
+
+test "validation_rejects_non_monotonic_indices_and_oob" {
+    let base: Vec<u8> = make_sample_bank()?
+
+    // Non-monotonic phdr.bag_index (set EOP bag_index = 0 while preset 0 has bag_index = 0 -> bump preset 0 to 1, EOP to 0)
+    let bad_mono_p: Vec<u8> = base.clone()
+    let .Some(phdr_off) = find_subchunk_offset(bad_mono_p.view_of(), FOURCC_PHDR) else { assert false; return }
+    bad_mono_p[phdr_off + 8u64 + 24u64] = 2u8 // preset 0 bag_index = 2
+    bad_mono_p[phdr_off + 8u64 + 38u64 + 24u64] = 1u8 // EOP bag_index = 1 (< 2)
+    let r1: Result<Sf2View, Sf2Error> = try { Sf2View.parse(bad_mono_p.view_of())? }
+    assert r1 is .Err(.NonMonotonicIndex { subchunk: .Phdr, .. })
+
+    // Out-of-bounds pbag.gen_index
+    let bad_oob_pbag: Vec<u8> = base.clone()
+    let .Some(pbag_off) = find_subchunk_offset(bad_oob_pbag.view_of(), FOURCC_PBAG) else { assert false; return }
+    bad_oob_pbag[pbag_off + 8u64 + 8u64] = 99u8 // terminal pbag gen_index = 99
+    let r2: Result<Sf2View, Sf2Error> = try { Sf2View.parse(bad_oob_pbag.view_of())? }
+    assert r2 is .Err(.IndexOutOfBounds { subchunk: .Pbag, .. })
+
+    // Non-monotonic ibag.mod_index
+    let bad_mono_ibag: Vec<u8> = base.clone()
+    let .Some(ibag_off) = find_subchunk_offset(bad_mono_ibag.view_of(), FOURCC_IBAG) else { assert false; return }
+    bad_mono_ibag[ibag_off + 8u64 + 2u64] = 2u8 // ibag[0].mod_index = 2
+    bad_mono_ibag[ibag_off + 8u64 + 4u64 + 2u64] = 1u8 // ibag[1].mod_index = 1 (< 2)
+    let r3: Result<Sf2View, Sf2Error> = try { Sf2View.parse(bad_mono_ibag.view_of())? }
+    assert r3 is .Err(.NonMonotonicIndex { subchunk: .Ibag, .. })
+
+    // Out-of-bounds instrument reference in pgen
+    let bad_inst_ref: Vec<u8> = base.clone()
+    let .Some(pgen_off) = find_subchunk_offset(bad_inst_ref.view_of(), FOURCC_PGEN) else { assert false; return }
+    let pgen_len: u64 = load_u32_le(bad_inst_ref.view_of(), pgen_off + 4u64).to_u64()
+    // Last non-terminal pgen is Instrument (oper 41); bump its target ID to 99
+    let inst_gen_pos: u64 = pgen_off + 8u64 + pgen_len - 8u64
+    assert load_u16_le(bad_inst_ref.view_of(), inst_gen_pos) == 41u16
+    bad_inst_ref[inst_gen_pos + 2u64] = 99u8
+    let r4: Result<Sf2View, Sf2Error> = try { Sf2View.parse(bad_inst_ref.view_of())? }
+    assert r4 is .Err(.IndexOutOfBounds { subchunk: .Pgen, .. })
+}
+
+test "validation_rejects_invalid_sample_bounds_and_mod_transform" {
+    let base: Vec<u8> = make_sample_bank()?
+
+    // Sample end > num_samples
+    let bad_end: Vec<u8> = base.clone()
+    let .Some(shdr_off) = find_subchunk_offset(bad_end.view_of(), FOURCC_SHDR) else { assert false; return }
+    bad_end[shdr_off + 8u64 + 24u64] = 250u8 // end = 250 > 108
+    let r1: Result<Sf2View, Sf2Error> = try { Sf2View.parse(bad_end.view_of())? }
+    assert r1 is .Err(.InvalidSampleBounds { sample_index: 0u32 })
+
+    // Sample start_loop > end_loop
+    let bad_loop: Vec<u8> = base.clone()
+    bad_loop[shdr_off + 8u64 + 28u64] = 7u8 // start_loop = 7 > end_loop = 6
+    let r2: Result<Sf2View, Sf2Error> = try { Sf2View.parse(bad_loop.view_of())? }
+    assert r2 is .Err(.InvalidSampleBounds { sample_index: 0u32 })
+
+    // Invalid modulator transform (1 instead of 0/2)
+    let bad_mod: Vec<u8> = base.clone()
+    let .Some(pmod_off) = find_subchunk_offset(bad_mod.view_of(), FOURCC_PMOD) else { assert false; return }
+    bad_mod[pmod_off + 8u64 + 8u64] = 1u8
+    let r3: Result<Sf2View, Sf2Error> = try { Sf2View.parse(bad_mod.view_of())? }
+    assert r3 is .Err(.UnknownModulatorTransform { raw: 1u16 })
+
+    // Invalid modulator destination (> 60)
+    let bad_dest: Vec<u8> = base.clone()
+    bad_dest[pmod_off + 8u64 + 2u64] = 99u8
+    let r4: Result<Sf2View, Sf2Error> = try { Sf2View.parse(bad_dest.view_of())? }
+    assert r4 is .Err(.UnknownModulatorDest { raw: 99u16 })
+}
+
+test "validation_rejects_bad_record_sizes_and_odd_smpl" {
+    let base: Vec<u8> = make_sample_bank()?
+
+    // Corrupt smpl size to odd (215 bytes) while keeping RIFF container consistent -> InvalidSmplChunkSize
+    let bad_smpl: Vec<u8> = base.clone()
+    let .Some(smpl_off) = find_subchunk_offset(bad_smpl.view_of(), FOURCC_SMPL) else { assert false; return }
+    bad_smpl[smpl_off + 4u64] = 215u8
+    let r1: Result<Sf2View, Sf2Error> = try { Sf2View.parse(bad_smpl.view_of())? }
+    assert r1 is .Err(.InvalidSmplChunkSize { size: 215u32 })
+
+    // Corrupt phdr size to non-multiple of 38 (37 bytes; note 37 + 1 pad = 38 so next chunk aligns? Wait: 76 -> 37 shifts next)
+    // Better: construct minimal pdta with invalid phdr length 10 inside valid RIFF framing
+    let pdta_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_chunk(mut pdta_b, FOURCC_PHDR, [0u8; 10])
+    push_chunk(mut pdta_b, FOURCC_PBAG, [0u8; 4])
+    push_chunk(mut pdta_b, FOURCC_PMOD, [0u8; 10])
+    push_chunk(mut pdta_b, FOURCC_PGEN, [0u8; 4])
+    push_chunk(mut pdta_b, FOURCC_INST, [0u8; 22])
+    push_chunk(mut pdta_b, FOURCC_IBAG, [0u8; 4])
+    push_chunk(mut pdta_b, FOURCC_IMOD, [0u8; 10])
+    push_chunk(mut pdta_b, FOURCC_IGEN, [0u8; 4])
+    push_chunk(mut pdta_b, FOURCC_SHDR, [0u8; 46])
+
+    let info_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_fourcc(mut info_b, FOURCC_IFIL)
+    info_b.push_u32_le(4u32)
+    info_b.push_u16_le(2u16)
+    info_b.push_u16_le(1u16)
+
+    let lists: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_list(mut lists, FOURCC_INFO, info_b.view_of())
+    push_list(mut lists, FOURCC_SDTA, [])
+    push_list(mut lists, FOURCC_PDTA, pdta_b.view_of())
+
+    let doc: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_fourcc(mut doc, FOURCC_RIFF)
+    doc.push_u32_le((4u64 + lists.len()).to_u32())
+    push_fourcc(mut doc, FOURCC_SFBK)
+    doc.push_bytes(lists.view_of())
+
+    let r2: Result<Sf2View, Sf2Error> = try { Sf2View.parse(doc.view_of())? }
+    assert r2 is .Err(.InvalidRecordChunkSize { subchunk: .Phdr, size: 10u32 })
+}
+
+test "validation_missing_mandatory_list_and_hydra_chunks" {
+    let info_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_fourcc(mut info_b, FOURCC_IFIL)
+    info_b.push_u32_le(4u32)
+    info_b.push_u16_le(2u16)
+    info_b.push_u16_le(1u16)
+
+    // Missing pdta
+    let l1: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_list(mut l1, FOURCC_INFO, info_b.view_of())
+    push_list(mut l1, FOURCC_SDTA, [])
+    let d1: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_fourcc(mut d1, FOURCC_RIFF)
+    d1.push_u32_le((4u64 + l1.len()).to_u32())
+    push_fourcc(mut d1, FOURCC_SFBK)
+    d1.push_bytes(l1.view_of())
+    let r1: Result<Sf2View, Sf2Error> = try { Sf2View.parse(d1.view_of())? }
+    assert r1 is .Err(.MissingHydraChunk)
+
+    // Missing shdr inside pdta
+    let pdta_no_shdr: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_chunk(mut pdta_no_shdr, FOURCC_PHDR, [0u8; 38])
+    push_chunk(mut pdta_no_shdr, FOURCC_PBAG, [0u8; 4])
+    push_chunk(mut pdta_no_shdr, FOURCC_PMOD, [0u8; 10])
+    push_chunk(mut pdta_no_shdr, FOURCC_PGEN, [0u8; 4])
+    push_chunk(mut pdta_no_shdr, FOURCC_INST, [0u8; 22])
+    push_chunk(mut pdta_no_shdr, FOURCC_IBAG, [0u8; 4])
+    push_chunk(mut pdta_no_shdr, FOURCC_IMOD, [0u8; 10])
+    push_chunk(mut pdta_no_shdr, FOURCC_IGEN, [0u8; 4])
+    let l2: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_list(mut l2, FOURCC_INFO, info_b.view_of())
+    push_list(mut l2, FOURCC_SDTA, [])
+    push_list(mut l2, FOURCC_PDTA, pdta_no_shdr.view_of())
+    let d2: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_fourcc(mut d2, FOURCC_RIFF)
+    d2.push_u32_le((4u64 + l2.len()).to_u32())
+    push_fourcc(mut d2, FOURCC_SFBK)
+    d2.push_bytes(l2.view_of())
+    let r2: Result<Sf2View, Sf2Error> = try { Sf2View.parse(d2.view_of())? }
+    assert r2 is .Err(.MissingHydraSubChunk { subchunk: .Shdr })
+}
+
+test "rom_sample_header_skips_ram_bounds_check" {
+    let w: Sf2Writer = Sf2Writer.new("ROM Bank")
+    // Add empty ROM sample (0 RAM points) with RomMono type
+    let s0: u16 = w.add_sample("RomWave", [], 0u32, 0u32, 44100u32, 60u8, 0i8, 0u16, .RomMono)?
+    let i0: u16 = w.add_instrument("RomInst")?
+    w.add_instrument_zone(i0, s0, [], [])?
+    let p0: u16 = w.add_preset("RomPreset", 0u16, 0u16)?
+    w.add_preset_zone(p0, i0, [], [])?
+    let raw: Vec<u8> = w.finish()?
+
+    // Patch shdr[0].end to 100000 (in ROM address space, larger than RAM smpl)
+    let .Some(shdr_off) = find_subchunk_offset(raw.view_of(), FOURCC_SHDR) else { assert false; return }
+    raw[shdr_off + 8u64 + 24u64] = 0xA0u8
+    raw[shdr_off + 8u64 + 25u64] = 0x86u8
+    raw[shdr_off + 8u64 + 26u64] = 0x01u8
+
+    let v: Sf2View = Sf2View.parse(raw.view_of())?
+    let .Some(sh) = v.sample_header_at(0u32) else { assert false; return }
+    assert sh.sample_type == .RomMono
+    assert sh.sample_type.is_rom()
+    assert sh.end == 100000u32
+}
+
+test "sm24_wrong_size_ignored_per_sf204_spec" {
+    // Build a valid 24-bit SF2.04 bank then truncate sm24 payload size by 2 bytes inside sdta
+    let w: Sf2Writer = Sf2Writer.new_v204("BadSm24Len")
+    let s0: u16 = w.add_sample_24("S", [1i16, 2i16, 3i16, 4i16], [10u8, 20u8, 30u8, 40u8], 0u32, 4u32, 44100u32, 60u8, 0i8, 0u16, .Mono)?
+    let i0: u16 = w.add_instrument("I")?
+    w.add_instrument_zone(i0, s0, [], [])?
+    let p0: u16 = w.add_preset("P", 0u16, 0u16)?
+    w.add_preset_zone(p0, i0, [], [])?
+    let raw: Vec<u8> = w.finish()?
+
+    // Rebuild sdta with a mismatched sm24 length (10 bytes instead of 50 bytes)
+    let v0: Sf2View = Sf2View.parse(raw.view_of())?
+    let sdta_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_chunk(mut sdta_b, FOURCC_SMPL, v0.smpl_bytes())
+    push_chunk(mut sdta_b, FOURCC_SM24, [0u8; 10])
+
+    let pdta_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_chunk(mut pdta_b, FOURCC_PHDR, v0.phdr_bytes())
+    push_chunk(mut pdta_b, FOURCC_PBAG, v0.pbag_bytes())
+    push_chunk(mut pdta_b, FOURCC_PMOD, v0.pmod_bytes())
+    push_chunk(mut pdta_b, FOURCC_PGEN, v0.pgen_bytes())
+    push_chunk(mut pdta_b, FOURCC_INST, v0.inst_bytes())
+    push_chunk(mut pdta_b, FOURCC_IBAG, v0.ibag_bytes())
+    push_chunk(mut pdta_b, FOURCC_IMOD, v0.imod_bytes())
+    push_chunk(mut pdta_b, FOURCC_IGEN, v0.igen_bytes())
+    push_chunk(mut pdta_b, FOURCC_SHDR, v0.shdr_bytes())
+
+    let lists: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_list(mut lists, FOURCC_INFO, v0.info_bytes())
+    push_list(mut lists, FOURCC_SDTA, sdta_b.view_of())
+    push_list(mut lists, FOURCC_PDTA, pdta_b.view_of())
+
+    let doc: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_fourcc(mut doc, FOURCC_RIFF)
+    doc.push_u32_le((4u64 + lists.len()).to_u32())
+    push_fourcc(mut doc, FOURCC_SFBK)
+    doc.push_bytes(lists.view_of())
+
+    let v1: Sf2View = Sf2View.parse(doc.view_of())?
+    assert v1.has_sm24()
+    assert !v1.has_valid_sm24()
+    assert v1.raw_sm24_bytes().len() == 10u64
+    assert v1.sm24_bytes().len() == 0u64
+}
+
+test "general_palette_and_source_type_full_coverage" {
+    let gp_codes: [u8; 9] = [0u8, 2u8, 3u8, 10u8, 13u8, 14u8, 16u8, 127u8, 42u8]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let gp: GeneralPalette = GeneralPalette.from_raw(gp_codes[i])
+        assert gp.to_raw() == gp_codes[i]
+        i += 1u64
+    }
+    assert GeneralPalette.from_raw(42u8) == .Unknown { raw: 42u8 }
+
+    let st_codes: [u8; 5] = [0u8, 1u8, 2u8, 3u8, 15u8]
+    i = 0u64
+    while i < 5u64 {
+        let st: SourceType = SourceType.from_raw(st_codes[i])
+        assert st.to_raw() == st_codes[i]
+        i += 1u64
+    }
+    assert SourceType.from_raw(15u8) == .Unknown { raw: 15u8 }
+}
+
+test "string_trim_lossy_utf8_and_oob_view_accessors" {
+    // Non-ASCII Latin-1 byte (0xE9) followed by NUL terminator
+    let latin1: [u8; 8] = [0x43u8, 0x61u8, 0x66u8, 0xE9u8, 0x00u8, 0x58u8, 0x59u8, 0x5Au8]
+    assert decode_sf2_str(latin1) == "Caf?"
+
+    // Trailing spaces & tabs before NUL
+    let padded: [u8; 10] = [0x41u8, 0x42u8, 0x20u8, 0x09u8, 0x20u8, 0x00u8, 0x43u8, 0x44u8, 0x00u8, 0x00u8]
+    assert bytes_eq(trim_nul_end_ws(padded), [0x41u8, 0x42u8])
+
+    // Out-of-bounds random-access helpers on Sf2View return None / empty iterators safely
+    let raw: Vec<u8> = make_sample_bank()?
+    let v: Sf2View = Sf2View.parse(raw.view_of())?
+    assert v.preset_at(99u32).is_none()
+    assert v.instrument_at(99u32).is_none()
+    assert v.sample_header_at(99u32).is_none()
+    assert v.find_preset(9u16, 9u16).is_none()
+    let pz_oob: ZoneIter = v.preset_zones(99u32)
+    assert pz_oob.next().is_none()
+    let iz_oob: ZoneIter = v.instrument_zones(99u32)
+    assert iz_oob.next().is_none()
+
+    // sample_pcm_range clamping when start > end or end > total
+    let clamped_empty: SamplePcmIter = v.sample_pcm_range(500u32, 100u32)
+    assert clamped_empty.remaining() == 0u32
+    assert clamped_empty.next().is_none()
+    let clamped_end: SamplePcmIter = v.sample_pcm_range(106u32, 9999u32)
+    assert clamped_end.remaining() == 2u32
+}
+
+test "riff_chunk_iter_odd_eof_and_generator_range_intersect" {
+    // Chunk with odd size 3 at exact end of container (no trailing pad byte)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("TEST")
+    b.push_u32_le(3u32)
+    b.push_byte(10u8)
+    b.push_byte(20u8)
+    b.push_byte(30u8)
+    let it: RiffChunkIter = RiffChunkIter.new(b.view_of(), 0u64, b.len())
+    let .Some(ch) = it.next()? else { assert false; return }
+    assert ch.size == 3u32
+    assert ch.payload.len() == 3u64 && ch.payload[2u64] == 30u8
+    assert it.next()?.is_none()
+
+    // GeneratorRange.intersect cases
+    let r_a: GeneratorRange = GeneratorRange { lo: 20u8, hi: 80u8 }
+    let r_b: GeneratorRange = GeneratorRange { lo: 50u8, hi: 100u8 }
+    let r_c: GeneratorRange = GeneratorRange { lo: 81u8, hi: 127u8 }
+    assert r_a.intersect(r_b) == .Some(GeneratorRange { lo: 50u8, hi: 80u8 })
+    assert r_a.intersect(r_c).is_none()
+    assert r_a.intersect(GeneratorRange { lo: 80u8, hi: 90u8 }) == .Some(GeneratorRange { lo: 80u8, hi: 80u8 })
+}

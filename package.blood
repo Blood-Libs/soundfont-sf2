@@ -1,0 +1,16 @@
+/// Pure Blood zero-allocation binary codec, zone resolver, and canonical writer for
+/// Creative Labs SoundFont 2.01 / 2.04 (`.sf2`) RIFF `sfbk` synthesizer banks:
+/// zero-alloc `@derive(Copy)` RIFF `sfbk` framing (`Sf2View`), `INFO` metadata
+/// (`InfoView`), all 9 Hydra (`pdta`) sub-chunk record codecs & streaming iterators
+/// (`PresetIter`, `ZoneIter`, `GeneratorIter`, `ModulatorIter`, `InstrumentIter`,
+/// `SampleHeaderIter`, `SamplePcmIter` 16-bit & 24-bit `smpl`+`sm24`), preset/instrument
+/// global+local zone resolution with `keyRange`/`velRange` filtering and additive
+/// generator inheritance, and canonical `.sf2` bank writer (`Sf2Writer`).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// compatible with native LLVM, BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "soundfont_sf2"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

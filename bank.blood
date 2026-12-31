@@ -1,0 +1,739 @@
+/// High-level owned `SoundFont` model, SF2 §7.3/§7.9 global+local zone resolution,
+/// `keyRange`/`velRange` matching, and SF2 §8.1.3/§9.4 additive generator inheritance
+/// (both owned via `SoundFont.resolve_zones` and 0-heap-alloc via `Sf2View.resolve_zones_into`).
+namespace soundfont_sf2
+
+// ---------------------------------------------------------------------------
+// 1. Owned Hydra Model (`SoundFont`, `Preset`, `Instrument`, `Zone`, `SampleHeader`)
+// ---------------------------------------------------------------------------
+
+/// Owned Preset Header decoded from `phdr`.
+pub struct PresetHeader {
+    pub name: str
+    pub preset: u16
+    pub bank: u16
+    pub bag_index: u16
+    pub library: u32
+    pub genre: u32
+    pub morphology: u32
+}
+
+/// Owned Instrument Header decoded from `inst`.
+pub struct InstrumentHeader {
+    pub name: str
+    pub bag_index: u16
+}
+
+/// Owned Sample Header decoded from `shdr`.
+pub struct SampleHeader {
+    pub name: str
+    pub start: u32
+    pub end: u32
+    pub start_loop: u32
+    pub end_loop: u32
+    pub sample_rate: u32
+    pub original_pitch: u8
+    pub pitch_correction: i8
+    pub sample_link: u16
+    pub sample_type: SampleLink
+}
+
+/// Owned Preset or Instrument Zone holding its generator and modulator lists.
+pub struct Zone {
+    pub generators: Vec<Generator>
+    pub modulators: Vec<Modulator>
+}
+
+/// Extract `KeyRange` (`oper = 43`) if present in this owned zone.
+pub fn Zone.key_range(z: Zone) -> Option<GeneratorRange> {
+    let i: u64 = 0u64
+    let n: u64 = z.generators.len()
+    while i < n {
+        let g: Generator = z.generators[i]
+        if g.gen_oper == .KeyRange {
+            return g.amount.as_range()
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Extract `VelRange` (`oper = 44`) if present in this owned zone.
+pub fn Zone.vel_range(z: Zone) -> Option<GeneratorRange> {
+    let i: u64 = 0u64
+    let n: u64 = z.generators.len()
+    while i < n {
+        let g: Generator = z.generators[i]
+        if g.gen_oper == .VelRange {
+            return g.amount.as_range()
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Extract `Instrument` index (`oper = 41`) if present.
+pub fn Zone.instrument_id(z: Zone) -> Option<u16> {
+    let i: u64 = 0u64
+    let n: u64 = z.generators.len()
+    while i < n {
+        let g: Generator = z.generators[i]
+        if g.gen_oper == .Instrument {
+            return g.amount.as_u16()
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Extract `SampleId` index (`oper = 53`) if present.
+pub fn Zone.sample_id(z: Zone) -> Option<u16> {
+    let i: u64 = 0u64
+    let n: u64 = z.generators.len()
+    while i < n {
+        let g: Generator = z.generators[i]
+        if g.gen_oper == .SampleId {
+            return g.amount.as_u16()
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Owned Preset with separated SF2 §7.3 Global Zone and Local Zones.
+pub struct Preset {
+    pub index: u32
+    pub header: PresetHeader
+    pub global_zone: Option<Zone>
+    pub zones: Vec<Zone>
+}
+
+/// Owned Instrument with separated SF2 §7.9 Global Zone and Local Zones.
+pub struct Instrument {
+    pub index: u32
+    pub header: InstrumentHeader
+    pub global_zone: Option<Zone>
+    pub zones: Vec<Zone>
+}
+
+/// Location metadata of the `sdta` sample data pool within the source buffer.
+@derive(Copy, Eq, Show)
+pub struct SamplePoolInfo {
+    pub smpl_offset: u64
+    pub smpl_len: u32
+    pub has_smpl: bool
+    pub sm24_offset: u64
+    pub sm24_len: u32
+    pub has_valid_sm24: bool
+}
+
+/// Fully parsed owned SoundFont 2.01 / 2.04 bank with resolved global/local zones.
+pub struct SoundFont {
+    pub info: Info
+    pub presets: Vec<Preset>
+    pub instruments: Vec<Instrument>
+    pub sample_headers: Vec<SampleHeader>
+    pub sample_pool: SamplePoolInfo
+}
+
+priv fn zone_view_to_owned(zv: ZoneView) -> Zone {
+    let gens: Vec<Generator> = Vec.with_capacity(zv.gen_count().to_u64())
+    let git: GeneratorIter = zv.generators()
+    loop {
+        let .Some(g) = git.next() else { break }
+        gens.push(g)
+    }
+    let mods: Vec<Modulator> = Vec.with_capacity(zv.mod_count().to_u64())
+    let mit: ModulatorIter = zv.modulators()
+    loop {
+        let .Some(m) = mit.next() else { break }
+        mods.push(m)
+    }
+    Zone { generators: gens, modulators: mods }
+}
+
+/// Build an owned `SoundFont` from a validated zero-alloc `Sf2View`.
+pub fn SoundFont.from_view(view: Sf2View) -> SoundFont fails { Sf2Error } {
+    let info_view: InfoView = view.info()?
+    let info: Info = info_view.to_owned()
+
+    // Presets with global vs local zone separation (SF2 §7.3)
+    let presets: Vec<Preset> = Vec.with_capacity(view.preset_count().to_u64())
+    let pit: PresetIter = view.presets()
+    loop {
+        let .Some(ph) = pit.next() else { break }
+        let global_zone: Option<Zone> = .None
+        let zones: Vec<Zone> = Vec.with_capacity(ph.zone_count().to_u64())
+        let zit: ZoneIter = view.preset_zones(ph.index)
+        loop {
+            let .Some(zv) = zit.next() else { break }
+            if zv.is_global() {
+                global_zone = .Some(zone_view_to_owned(zv))
+            } else {
+                zones.push(zone_view_to_owned(zv))
+            }
+        }
+        presets.push(Preset {
+            index: ph.index,
+            header: PresetHeader {
+                name: decode_sf2_str(ph.name),
+                preset: ph.preset,
+                bank: ph.bank,
+                bag_index: ph.bag_index,
+                library: ph.library,
+                genre: ph.genre,
+                morphology: ph.morphology,
+            },
+            global_zone,
+            zones,
+        })
+    }
+
+    // Instruments with global vs local zone separation (SF2 §7.9)
+    let instruments: Vec<Instrument> = Vec.with_capacity(view.instrument_count().to_u64())
+    let iit: InstrumentIter = view.instruments()
+    loop {
+        let .Some(ih) = iit.next() else { break }
+        let global_zone: Option<Zone> = .None
+        let zones: Vec<Zone> = Vec.with_capacity(ih.zone_count().to_u64())
+        let zit: ZoneIter = view.instrument_zones(ih.index)
+        loop {
+            let .Some(zv) = zit.next() else { break }
+            if zv.is_global() {
+                global_zone = .Some(zone_view_to_owned(zv))
+            } else {
+                zones.push(zone_view_to_owned(zv))
+            }
+        }
+        instruments.push(Instrument {
+            index: ih.index,
+            header: InstrumentHeader {
+                name: decode_sf2_str(ih.name),
+                bag_index: ih.bag_index,
+            },
+            global_zone,
+            zones,
+        })
+    }
+
+    // Sample headers
+    let sample_headers: Vec<SampleHeader> = Vec.with_capacity(view.sample_count().to_u64())
+    let sit: SampleHeaderIter = view.sample_headers()
+    loop {
+        let .Some(sh) = sit.next() else { break }
+        sample_headers.push(SampleHeader {
+            name: decode_sf2_str(sh.name),
+            start: sh.start,
+            end: sh.end,
+            start_loop: sh.start_loop,
+            end_loop: sh.end_loop,
+            sample_rate: sh.sample_rate,
+            original_pitch: sh.original_pitch,
+            pitch_correction: sh.pitch_correction,
+            sample_link: sh.sample_link,
+            sample_type: sh.sample_type,
+        })
+    }
+
+    let sample_pool: SamplePoolInfo = SamplePoolInfo {
+        smpl_offset: view.smpl_offset(),
+        smpl_len: view.smpl_len(),
+        has_smpl: view.has_smpl(),
+        sm24_offset: view.sm24_offset(),
+        sm24_len: view.sm24_len(),
+        has_valid_sm24: view.has_valid_sm24(),
+    }
+
+    SoundFont { info, presets, instruments, sample_headers, sample_pool }
+}
+
+/// Parse a SoundFont 2.01 / 2.04 buffer directly into an owned `SoundFont`.
+pub fn SoundFont.parse(data: [u8]) -> SoundFont fails { Sf2Error } {
+    let view: Sf2View = Sf2View.parse(data)?
+    SoundFont.from_view(view)?
+}
+
+/// Parse a SoundFont buffer with custom `Sf2ParseOptions` into an owned `SoundFont`.
+pub fn SoundFont.parse_with(data: [u8], opts: Sf2ParseOptions) -> SoundFont fails { Sf2Error } {
+    let view: Sf2View = Sf2View.parse_with(data, opts)?
+    SoundFont.from_view(view)?
+}
+
+/// Look up the index of the first preset matching `(bank, preset)`.
+pub fn SoundFont.find_preset_index(sf: SoundFont, bank: u16, preset: u16) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = sf.presets.len()
+    while i < n {
+        if sf.presets[i].header.bank == bank && sf.presets[i].header.preset == preset {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Look up a read-only view of the first preset matching `(bank, preset)`.
+pub fn SoundFont.find_preset(sf: SoundFont, bank: u16, preset: u16) -> Option<view Preset> {
+    let .Some(idx) = sf.find_preset_index(bank, preset) else { return .None }
+    sf.presets.get_view(idx)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Resolved Synth Zone & SF2 §8.1.3 / §9.4 Generator Inheritance Engine
+// ---------------------------------------------------------------------------
+
+/// Effective SoundFont generator table (`0..60`) after applying SF2 §8.1.3 defaults,
+/// Instrument Global -> Instrument Local overrides, and Preset Global -> Preset Local
+/// additive offsets.
+@derive(Copy, Eq)
+pub struct ResolvedGenerators {
+    /// Effective resolved value for each generator index `0..60`.
+    pub values: [i32; 60]
+    /// Bitmask of generator indices explicitly set at instrument or preset level.
+    pub explicit_mask: u64
+}
+
+/// Initialize all 60 generators to their official SF2 §8.1.3 default values.
+pub fn ResolvedGenerators.defaults() -> ResolvedGenerators {
+    let values: [i32; 60] = [0i32; 60]
+    let i: u64 = 0u64
+    while i < 60u64 {
+        values[i] = GeneratorType.from_raw(i.to_u16()).default_value()
+        i += 1u64
+    }
+    ResolvedGenerators { values, explicit_mask: 0u64 }
+}
+
+/// Read the effective resolved integer value for generator `oper`.
+@inline(always)
+pub fn ResolvedGenerators.get(rg: ResolvedGenerators, oper: GeneratorType) -> i32 {
+    let raw: u16 = oper.to_raw()
+    if raw < 60u16 {
+        rg.values[raw.to_u64()]
+    } else {
+        0i32
+    }
+}
+
+/// Returns `true` if generator `oper` was explicitly set by an instrument or preset zone.
+@inline(always)
+pub fn ResolvedGenerators.is_explicit(rg: ResolvedGenerators, oper: GeneratorType) -> bool {
+    let raw: u16 = oper.to_raw()
+    if raw < 60u16 {
+        (rg.explicit_mask & (1u64 << raw.to_u64())) != 0u64
+    } else {
+        false
+    }
+}
+
+/// Fully resolved synth voice zone for a `(bank, preset, midi_key, midi_vel)` query.
+@derive(Copy, Eq)
+pub struct ResolvedZone {
+    /// Index of the matched preset in `phdr`.
+    pub preset_index: u32
+    /// Index of the matched instrument in `inst`.
+    pub instrument_index: u16
+    /// Index of the matched sample header in `shdr`.
+    pub sample_index: u16
+    /// Effective intersected MIDI key range (`preset ∩ instrument`).
+    pub key_range: GeneratorRange
+    /// Effective intersected MIDI velocity range (`preset ∩ instrument`).
+    pub vel_range: GeneratorRange
+    /// Effective generator values after Instrument override + Preset additive inheritance.
+    pub generators: ResolvedGenerators
+}
+
+/// Empty placeholder `ResolvedZone` useful for pre-allocating stack output arrays
+/// passed to zero-alloc `Sf2View.resolve_zones_into`.
+pub fn ResolvedZone.empty() -> ResolvedZone {
+    ResolvedZone {
+        preset_index: 0u32,
+        instrument_index: 0u16,
+        sample_index: 0u16,
+        key_range: GeneratorRange.full(),
+        vel_range: GeneratorRange.full(),
+        generators: ResolvedGenerators.defaults(),
+    }
+}
+
+/// Convenience accessor for any resolved generator value.
+@inline(always)
+pub fn ResolvedZone.get(rz: ResolvedZone, oper: GeneratorType) -> i32 {
+    rz.generators.get(oper)
+}
+
+/// Combined sample start address offset (`StartAddrsOffset + 32768 * StartAddrsCoarseOffset`).
+@inline(always)
+pub fn ResolvedZone.sample_start_offset(rz: ResolvedZone) -> i64 {
+    rz.get(.StartAddrsOffset).to_i64() + rz.get(.StartAddrsCoarseOffset).to_i64() * 32768i64
+}
+
+/// Combined sample end address offset (`EndAddrsOffset + 32768 * EndAddrsCoarseOffset`).
+@inline(always)
+pub fn ResolvedZone.sample_end_offset(rz: ResolvedZone) -> i64 {
+    rz.get(.EndAddrsOffset).to_i64() + rz.get(.EndAddrsCoarseOffset).to_i64() * 32768i64
+}
+
+/// Combined sample loop start offset (`StartloopAddrsOffset + 32768 * StartloopAddrsCoarseOffset`).
+@inline(always)
+pub fn ResolvedZone.loop_start_offset(rz: ResolvedZone) -> i64 {
+    rz.get(.StartloopAddrsOffset).to_i64()
+        + rz.get(.StartloopAddrsCoarseOffset).to_i64() * 32768i64
+}
+
+/// Combined sample loop end offset (`EndloopAddrsOffset + 32768 * EndloopAddrsCoarseOffset`).
+@inline(always)
+pub fn ResolvedZone.loop_end_offset(rz: ResolvedZone) -> i64 {
+    rz.get(.EndloopAddrsOffset).to_i64()
+        + rz.get(.EndloopAddrsCoarseOffset).to_i64() * 32768i64
+}
+
+/// Sample playback loop mode (`SampleModes & 3`: 0 = no loop, 1 = loop continuously, 3 = loop until release).
+@inline(always)
+pub fn ResolvedZone.sample_mode(rz: ResolvedZone) -> u16 {
+    (rz.get(.SampleModes).to_u32() & 3u32).to_u16()
+}
+
+/// Effective MIDI root key (`OverridingRootKey` if in `0..=127`, otherwise `sample_orig_pitch`).
+@inline(always)
+pub fn ResolvedZone.effective_root_key(rz: ResolvedZone, sample_orig_pitch: u8) -> u8 {
+    let ovr: i32 = rz.get(.OverridingRootKey)
+    if ovr >= 0i32 && ovr <= 127i32 {
+        ovr.to_u8()
+    } else {
+        sample_orig_pitch
+    }
+}
+
+priv fn is_inst_value_generator(oper: GeneratorType) -> bool {
+    match oper {
+        .Instrument
+        | .SampleId
+        | .KeyRange
+        | .VelRange
+        | .Unused1
+        | .Unused2
+        | .Unused3
+        | .Unused4
+        | .Unused5
+        | .Reserved1
+        | .Reserved2
+        | .Reserved3
+        | .EndOper
+        | .Unknown { .. } => false,
+        _ => true,
+    }
+}
+
+priv fn apply_inst_gen_iter(mut rg: ResolvedGenerators, mut it: GeneratorIter) -> ResolvedGenerators {
+    loop {
+        let .Some(g) = it.next() else { break }
+        if is_inst_value_generator(g.gen_oper) {
+            let raw: u64 = g.gen_oper.to_raw().to_u64()
+            if raw < 60u64 {
+                if g.amount.as_i16() is .Some(v) {
+                    rg.values[raw] = v.to_i32()
+                    rg.explicit_mask = rg.explicit_mask | (1u64 << raw)
+                }
+            }
+        }
+    }
+    rg
+}
+
+priv fn collect_preset_deltas_iter(
+    mut deltas: [i32; 60],
+    mask0: u64,
+    mut it: GeneratorIter,
+) -> ([i32; 60], u64) {
+    let mask: u64 = mask0
+    loop {
+        let .Some(g) = it.next() else { break }
+        if g.gen_oper.is_additive_at_preset() {
+            let raw: u64 = g.gen_oper.to_raw().to_u64()
+            if raw < 60u64 {
+                if g.amount.as_i16() is .Some(v) {
+                    deltas[raw] = v.to_i32()
+                    mask = mask | (1u64 << raw)
+                }
+            }
+        }
+    }
+    (deltas, mask)
+}
+
+priv fn apply_preset_deltas(
+    mut rg: ResolvedGenerators,
+    deltas: [i32; 60],
+    pmask: u64,
+) -> ResolvedGenerators {
+    let i: u64 = 0u64
+    while i < 60u64 {
+        let bit: u64 = 1u64 << i
+        if (pmask & bit) != 0u64 {
+            rg.values[i] = rg.values[i] + deltas[i]
+            rg.explicit_mask = rg.explicit_mask | bit
+        }
+        i += 1u64
+    }
+    rg
+}
+
+/// Zero-allocation zone resolution directly on `Sf2View` for `(bank, preset, midi_key, midi_vel)`.
+///
+/// Writes all matched `ResolvedZone` records into `out` and returns the total number of
+/// matched zones. Fails with `Sf2Error.BufferTooSmall` if more zones match than `out.len()`,
+/// `Sf2Error.InvalidMidiValue` if `midi_key > 127` or `midi_vel > 127`, or
+/// `Sf2Error.PresetNotFound` if `(bank, preset)` does not exist.
+pub fn Sf2View.resolve_zones_into(
+    v: Sf2View,
+    bank: u16,
+    preset: u16,
+    midi_key: u8,
+    midi_vel: u8,
+    mut out: [ResolvedZone],
+) -> u64 fails { Sf2Error } {
+    if midi_key > 127u8 {
+        fail .InvalidMidiValue { value: midi_key }
+    }
+    if midi_vel > 127u8 {
+        fail .InvalidMidiValue { value: midi_vel }
+    }
+    let .Some(ph) = v.find_preset(bank, preset) else {
+        fail .PresetNotFound { bank, preset }
+    }
+
+    // Check optional preset global zone (first zone without Instrument generator)
+    let p_has_global: bool = false
+    let p_global_deltas: [i32; 60] = [0i32; 60]
+    let p_global_mask: u64 = 0u64
+
+    let pz_scan: ZoneIter = v.preset_zones(ph.index)
+    if pz_scan.next() is .Some(first_pz) {
+        if first_pz.is_global() {
+            p_has_global = true
+            let git: GeneratorIter = first_pz.generators()
+            let (d, m): ([i32; 60], u64) = collect_preset_deltas_iter(mut p_global_deltas, 0u64, mut git)
+            p_global_deltas = d
+            p_global_mask = m
+        }
+    }
+
+    let count: u64 = 0u64
+    let pzit: ZoneIter = v.preset_zones(ph.index)
+    loop {
+        let .Some(pz) = pzit.next() else { break }
+        if pz.is_global() {
+            continue
+        }
+        let .Some(inst_id) = pz.instrument_id() else {
+            continue
+        }
+        let p_kr: GeneratorRange = pz.key_range() ?? GeneratorRange.full()
+        let p_vr: GeneratorRange = pz.vel_range() ?? GeneratorRange.full()
+        if !p_kr.contains(midi_key) || !p_vr.contains(midi_vel) {
+            continue
+        }
+
+        // Preset local overrides preset global
+        let p_deltas: [i32; 60] = if p_has_global { p_global_deltas } else { [0i32; 60] }
+        let p_mask: u64 = if p_has_global { p_global_mask } else { 0u64 }
+        let pgit: GeneratorIter = pz.generators()
+        let (pd, pm): ([i32; 60], u64) = collect_preset_deltas_iter(mut p_deltas, p_mask, mut pgit)
+
+        // Instrument global zone (first zone without SampleId)
+        let i_base: ResolvedGenerators = ResolvedGenerators.defaults()
+        let iz_scan: ZoneIter = v.instrument_zones(inst_id.to_u32())
+        if iz_scan.next() is .Some(first_iz) {
+            if first_iz.is_global() {
+                let igit: GeneratorIter = first_iz.generators()
+                i_base = apply_inst_gen_iter(mut i_base, mut igit)
+            }
+        }
+
+        // Match instrument local zones
+        let izit: ZoneIter = v.instrument_zones(inst_id.to_u32())
+        loop {
+            let .Some(iz) = izit.next() else { break }
+            if iz.is_global() {
+                continue
+            }
+            let .Some(sample_id) = iz.sample_id() else {
+                continue
+            }
+            let i_kr: GeneratorRange = iz.key_range() ?? GeneratorRange.full()
+            let i_vr: GeneratorRange = iz.vel_range() ?? GeneratorRange.full()
+            if !i_kr.contains(midi_key) || !i_vr.contains(midi_vel) {
+                continue
+            }
+
+            let rg: ResolvedGenerators = i_base
+            let lgit: GeneratorIter = iz.generators()
+            rg = apply_inst_gen_iter(mut rg, mut lgit)
+            rg = apply_preset_deltas(mut rg, pd, pm)
+
+            let eff_kr: GeneratorRange = p_kr.intersect(i_kr) ?? i_kr
+            let eff_vr: GeneratorRange = p_vr.intersect(i_vr) ?? i_vr
+
+            if count >= out.len() {
+                fail .BufferTooSmall { needed: count + 1u64, available: out.len() }
+            }
+            out[count] = ResolvedZone {
+                preset_index: ph.index,
+                instrument_index: inst_id,
+                sample_index: sample_id,
+                key_range: eff_kr,
+                vel_range: eff_vr,
+                generators: rg,
+            }
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn apply_inst_gen_slice(mut rg: ResolvedGenerators, gens: [Generator]) -> ResolvedGenerators {
+    let i: u64 = 0u64
+    let n: u64 = gens.len()
+    while i < n {
+        let g: Generator = gens[i]
+        if is_inst_value_generator(g.gen_oper) {
+            let raw: u64 = g.gen_oper.to_raw().to_u64()
+            if raw < 60u64 {
+                if g.amount.as_i16() is .Some(v) {
+                    rg.values[raw] = v.to_i32()
+                    rg.explicit_mask = rg.explicit_mask | (1u64 << raw)
+                }
+            }
+        }
+        i += 1u64
+    }
+    rg
+}
+
+priv fn collect_preset_deltas_slice(
+    mut deltas: [i32; 60],
+    mask0: u64,
+    gens: [Generator],
+) -> ([i32; 60], u64) {
+    let mask: u64 = mask0
+    let i: u64 = 0u64
+    let n: u64 = gens.len()
+    while i < n {
+        let g: Generator = gens[i]
+        if g.gen_oper.is_additive_at_preset() {
+            let raw: u64 = g.gen_oper.to_raw().to_u64()
+            if raw < 60u64 {
+                if g.amount.as_i16() is .Some(v) {
+                    deltas[raw] = v.to_i32()
+                    mask = mask | (1u64 << raw)
+                }
+            }
+        }
+        i += 1u64
+    }
+    (deltas, mask)
+}
+
+/// Resolve all active synth zones for `(bank, preset, midi_key, midi_vel)` on an owned `SoundFont`,
+/// applying global/local zones, `keyRange`/`velRange` filtering, and additive Preset-over-Instrument
+/// generator inheritance per SF2 §7.3, §7.9, §8.1.3 & §9.4.
+pub fn SoundFont.resolve_zones(
+    sf: SoundFont,
+    bank: u16,
+    preset: u16,
+    midi_key: u8,
+    midi_vel: u8,
+) -> Vec<ResolvedZone> fails { Sf2Error } {
+    if midi_key > 127u8 {
+        fail .InvalidMidiValue { value: midi_key }
+    }
+    if midi_vel > 127u8 {
+        fail .InvalidMidiValue { value: midi_vel }
+    }
+    let .Some(pidx) = sf.find_preset_index(bank, preset) else {
+        fail .PresetNotFound { bank, preset }
+    }
+
+    let p_global_deltas: [i32; 60] = [0i32; 60]
+    let p_global_mask: u64 = 0u64
+    if sf.presets[pidx].global_zone is .Some(gz) {
+        let (d, m): ([i32; 60], u64) = collect_preset_deltas_slice(
+            mut p_global_deltas,
+            0u64,
+            gz.generators.view_of(),
+        )
+        p_global_deltas = d
+        p_global_mask = m
+    }
+
+    let out: Vec<ResolvedZone> = Vec.new()
+    let p_zone_count: u64 = sf.presets[pidx].zones.len()
+    let pzi: u64 = 0u64
+    while pzi < p_zone_count {
+        let .Some(inst_id) = sf.presets[pidx].zones[pzi].instrument_id() else {
+            pzi += 1u64
+            continue
+        }
+        let p_kr: GeneratorRange = sf.presets[pidx].zones[pzi].key_range() ?? GeneratorRange.full()
+        let p_vr: GeneratorRange = sf.presets[pidx].zones[pzi].vel_range() ?? GeneratorRange.full()
+        if !p_kr.contains(midi_key) || !p_vr.contains(midi_vel) {
+            pzi += 1u64
+            continue
+        }
+        let inst_u64: u64 = inst_id.to_u64()
+        if inst_u64 >= sf.instruments.len() {
+            fail .IndexOutOfBounds {
+                subchunk: .Pgen,
+                index: inst_id.to_u32(),
+                limit: sf.instruments.len().to_u32(),
+            }
+        }
+
+        let p_deltas: [i32; 60] = p_global_deltas
+        let (pd, pm): ([i32; 60], u64) = collect_preset_deltas_slice(
+            mut p_deltas,
+            p_global_mask,
+            sf.presets[pidx].zones[pzi].generators.view_of(),
+        )
+
+        let i_base: ResolvedGenerators = ResolvedGenerators.defaults()
+        if sf.instruments[inst_u64].global_zone is .Some(igz) {
+            i_base = apply_inst_gen_slice(mut i_base, igz.generators.view_of())
+        }
+
+        let i_zone_count: u64 = sf.instruments[inst_u64].zones.len()
+        let izi: u64 = 0u64
+        while izi < i_zone_count {
+            let .Some(sample_id) = sf.instruments[inst_u64].zones[izi].sample_id() else {
+                izi += 1u64
+                continue
+            }
+            let i_kr: GeneratorRange = sf.instruments[inst_u64].zones[izi].key_range() ?? GeneratorRange.full()
+            let i_vr: GeneratorRange = sf.instruments[inst_u64].zones[izi].vel_range() ?? GeneratorRange.full()
+            if !i_kr.contains(midi_key) || !i_vr.contains(midi_vel) {
+                izi += 1u64
+                continue
+            }
+
+            let rg: ResolvedGenerators = i_base
+            rg = apply_inst_gen_slice(mut rg, sf.instruments[inst_u64].zones[izi].generators.view_of())
+            rg = apply_preset_deltas(mut rg, pd, pm)
+
+            let eff_kr: GeneratorRange = p_kr.intersect(i_kr) ?? i_kr
+            let eff_vr: GeneratorRange = p_vr.intersect(i_vr) ?? i_vr
+
+            out.push(ResolvedZone {
+                preset_index: sf.presets[pidx].index,
+                instrument_index: inst_id,
+                sample_index: sample_id,
+                key_range: eff_kr,
+                vel_range: eff_vr,
+                generators: rg,
+            })
+            izi += 1u64
+        }
+        pzi += 1u64
+    }
+    out
+}

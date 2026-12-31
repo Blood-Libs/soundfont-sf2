@@ -1,0 +1,789 @@
+/// Canonical SoundFont 2.01 / 2.04 (`.sf2`) RIFF `sfbk` binary writer (`Sf2Writer`).
+///
+/// Emits 100% spec-compliant SoundFont banks (`LIST(INFO)` + `LIST(sdta)` with `smpl` and
+/// optional 24-bit `sm24` + `LIST(pdta)` with all 9 Hydra sub-chunks, mandatory 46-zero
+/// sample padding, canonical generator ordering, and `"EOP"` / `"EOI"` / `"EOS"` terminal
+/// records) directly readable by `soundfont_sf2.Sf2View` and upstream `soundfont 0.1.0`.
+namespace soundfont_sf2
+
+priv struct WriterZone {
+    is_global: bool
+    target_id: u16
+    generators: Vec<Generator>
+    modulators: Vec<Modulator>
+}
+
+priv struct WriterInstrument {
+    name: str
+    zones: Vec<WriterZone>
+}
+
+priv struct WriterPreset {
+    name: str
+    bank: u16
+    preset: u16
+    library: u32
+    genre: u32
+    morphology: u32
+    zones: Vec<WriterZone>
+}
+
+priv struct WriterSample {
+    name: str
+    start: u32
+    end: u32
+    start_loop: u32
+    end_loop: u32
+    sample_rate: u32
+    original_pitch: u8
+    pitch_correction: i8
+    sample_link: u16
+    sample_type: SampleLink
+}
+
+/// Canonical SoundFont 2.01 / 2.04 `.sf2` bank builder.
+pub struct Sf2Writer {
+    priv version: SoundFontVersion
+    priv sound_engine: str
+    priv bank_name: str
+    priv rom_name: Option<str>
+    priv rom_version: Option<SoundFontVersion>
+    priv creation_date: Option<str>
+    priv engineers: Option<str>
+    priv product: Option<str>
+    priv copyright: Option<str>
+    priv comments: Option<str>
+    priv software: Option<str>
+    priv smpl: std.bytes.Bytes
+    priv sm24: std.bytes.Bytes
+    priv has_24bit: bool
+    priv sample_points: u32
+    priv samples: Vec<WriterSample>
+    priv instruments: Vec<WriterInstrument>
+    priv presets: Vec<WriterPreset>
+}
+
+/// Create a new SoundFont 2.01 bank writer with default engine `"EMU8000"`.
+pub fn Sf2Writer.new(bank_name: str) -> Sf2Writer {
+    Sf2Writer {
+        version: SoundFontVersion.v201(),
+        sound_engine: "EMU8000",
+        bank_name: bank_name.clone(),
+        rom_name: .None,
+        rom_version: .None,
+        creation_date: .None,
+        engineers: .None,
+        product: .None,
+        copyright: .None,
+        comments: .None,
+        software: .Some("soundfont_sf2"),
+        smpl: std.bytes.Bytes.new(),
+        sm24: std.bytes.Bytes.new(),
+        has_24bit: false,
+        sample_points: 0u32,
+        samples: Vec.new(),
+        instruments: Vec.new(),
+        presets: Vec.new(),
+    }
+}
+
+/// Create a new SoundFont 2.04 bank writer (enables 24-bit `sm24` audio).
+pub fn Sf2Writer.new_v204(bank_name: str) -> Sf2Writer {
+    let w: Sf2Writer = Sf2Writer.new(bank_name)
+    w.version = SoundFontVersion.v204()
+    w
+}
+
+/// Set the `ifil` SoundFont version.
+pub fn Sf2Writer.set_version(mut w: Sf2Writer, version: SoundFontVersion) {
+    w.version = version
+}
+
+/// Set the `isng` target sound engine string.
+pub fn Sf2Writer.set_sound_engine(mut w: Sf2Writer, engine: str) {
+    w.sound_engine = engine.clone()
+}
+
+/// Set the `INAM` SoundFont bank name string.
+pub fn Sf2Writer.set_bank_name(mut w: Sf2Writer, name: str) {
+    w.bank_name = name.clone()
+}
+
+/// Set optional `irom` Sound ROM name.
+pub fn Sf2Writer.set_rom_name(mut w: Sf2Writer, name: str) {
+    w.rom_name = .Some(name.clone())
+}
+
+/// Set optional `iver` Sound ROM version.
+pub fn Sf2Writer.set_rom_version(mut w: Sf2Writer, ver: SoundFontVersion) {
+    w.rom_version = .Some(ver)
+}
+
+/// Set optional `ICRD` creation date.
+pub fn Sf2Writer.set_creation_date(mut w: Sf2Writer, date: str) {
+    w.creation_date = .Some(date.clone())
+}
+
+/// Set optional `IENG` sound designers / engineers.
+pub fn Sf2Writer.set_engineers(mut w: Sf2Writer, engineers: str) {
+    w.engineers = .Some(engineers.clone())
+}
+
+/// Set optional `IPRD` target product.
+pub fn Sf2Writer.set_product(mut w: Sf2Writer, product: str) {
+    w.product = .Some(product.clone())
+}
+
+/// Set optional `ICOP` copyright string.
+pub fn Sf2Writer.set_copyright(mut w: Sf2Writer, copyright: str) {
+    w.copyright = .Some(copyright.clone())
+}
+
+/// Set optional `ICMT` comments string.
+pub fn Sf2Writer.set_comments(mut w: Sf2Writer, comments: str) {
+    w.comments = .Some(comments.clone())
+}
+
+/// Set optional `ISFT` software string.
+pub fn Sf2Writer.set_software(mut w: Sf2Writer, software: str) {
+    w.software = .Some(software.clone())
+}
+
+/// Clear optional `ISFT` software string.
+pub fn Sf2Writer.clear_software(mut w: Sf2Writer) {
+    w.software = .None
+}
+
+/// Append a 16-bit PCM sample to `sdta/smpl` (automatically appending 46 zero-valued
+/// terminator points per SF2 §6.1) and register its `shdr` record.
+///
+/// `rel_loop_start` and `rel_loop_end` are offsets relative to the beginning of `pcm16`
+/// (`0 <= rel_loop_start <= rel_loop_end <= pcm16.len()`). Returns the assigned `sample_id`.
+pub fn Sf2Writer.add_sample(
+    mut w: Sf2Writer,
+    name: str,
+    pcm16: [i16],
+    rel_loop_start: u32,
+    rel_loop_end: u32,
+    sample_rate: u32,
+    original_pitch: u8,
+    pitch_correction: i8,
+    sample_link: u16,
+    sample_type: SampleLink,
+) -> u16 fails { Sf2Error } {
+    let empty_lsb: [u8] = []
+    w.add_sample_internal(
+        name,
+        pcm16,
+        empty_lsb,
+        false,
+        rel_loop_start,
+        rel_loop_end,
+        sample_rate,
+        original_pitch,
+        pitch_correction,
+        sample_link,
+        sample_type,
+    )?
+}
+
+/// Append a 24-bit PCM sample (`pcm16` upper 16-bit + `lsb8` lower 8-bit) to `sdta/smpl`
+/// and `sdta/sm24` (upgrading `ifil` to `2.4` if lower) and register its `shdr` record.
+pub fn Sf2Writer.add_sample_24(
+    mut w: Sf2Writer,
+    name: str,
+    pcm16: [i16],
+    lsb8: [u8],
+    rel_loop_start: u32,
+    rel_loop_end: u32,
+    sample_rate: u32,
+    original_pitch: u8,
+    pitch_correction: i8,
+    sample_link: u16,
+    sample_type: SampleLink,
+) -> u16 fails { Sf2Error } {
+    if pcm16.len() != lsb8.len() {
+        fail .InvalidWriterInput
+    }
+    if !w.version.supports_24bit() {
+        w.version = SoundFontVersion.v204()
+    }
+    w.add_sample_internal(
+        name,
+        pcm16,
+        lsb8,
+        true,
+        rel_loop_start,
+        rel_loop_end,
+        sample_rate,
+        original_pitch,
+        pitch_correction,
+        sample_link,
+        sample_type,
+    )?
+}
+
+priv fn Sf2Writer.add_sample_internal(
+    mut w: Sf2Writer,
+    name: str,
+    pcm16: [i16],
+    lsb8: [u8],
+    with_lsb: bool,
+    rel_loop_start: u32,
+    rel_loop_end: u32,
+    sample_rate: u32,
+    original_pitch: u8,
+    pitch_correction: i8,
+    sample_link: u16,
+    sample_type: SampleLink,
+) -> u16 fails { Sf2Error } {
+    if w.samples.len() >= 65534u64 {
+        fail .InvalidWriterInput
+    }
+    let n: u64 = pcm16.len()
+    if rel_loop_start > rel_loop_end || rel_loop_end.to_u64() > n {
+        fail .InvalidWriterInput
+    }
+    let added: u64 = checked_add_u64(n, SF2_SAMPLE_TERMINATOR_ZEROS)?
+    let new_total: u64 = checked_add_u64(w.sample_points.to_u64(), added)?
+    if new_total > 0x7FFF_FFFFu64 {
+        fail .IntegerOverflow
+    }
+
+    // If enabling 24-bit after prior 16-bit samples, backfill prior points with 0 LSB.
+    if with_lsb && !w.has_24bit {
+        w.has_24bit = true
+        let z: u32 = 0u32
+        while z < w.sample_points {
+            w.sm24.push_byte(0u8)
+            z += 1u32
+        }
+    }
+
+    let start: u32 = w.sample_points
+    let end: u32 = start + n.to_u32()
+    let i: u64 = 0u64
+    while i < n {
+        w.smpl.push_u16_le(pcm16[i].to_u16())
+        if w.has_24bit {
+            let b: u8 = if with_lsb { lsb8[i] } else { 0u8 }
+            w.sm24.push_byte(b)
+        }
+        i += 1u64
+    }
+    // Append mandatory 46 zero-valued terminator points (SF2 §6.1)
+    let t: u64 = 0u64
+    while t < SF2_SAMPLE_TERMINATOR_ZEROS {
+        w.smpl.push_u16_le(0u16)
+        if w.has_24bit {
+            w.sm24.push_byte(0u8)
+        }
+        t += 1u64
+    }
+    w.sample_points = new_total.to_u32()
+
+    let id: u16 = w.samples.len().to_u16()
+    w.samples.push(WriterSample {
+        name: name.clone(),
+        start,
+        end,
+        start_loop: start + rel_loop_start,
+        end_loop: start + rel_loop_end,
+        sample_rate,
+        original_pitch,
+        pitch_correction,
+        sample_link,
+        sample_type,
+    })
+    id
+}
+
+/// Register a new instrument and return its `instrument_id`.
+pub fn Sf2Writer.add_instrument(mut w: Sf2Writer, name: str) -> u16 fails { Sf2Error } {
+    if w.instruments.len() >= 65534u64 {
+        fail .InvalidWriterInput
+    }
+    let id: u16 = w.instruments.len().to_u16()
+    w.instruments.push(WriterInstrument { name: name.clone(), zones: Vec.new() })
+    id
+}
+
+priv fn copy_gens_ordered(gens: [Generator], target_oper: GeneratorType, target_id: u16, is_global: bool) -> Vec<Generator> {
+    let out: Vec<Generator> = Vec.with_capacity(gens.len() + 1u64)
+    // SF2 §7.3/§7.9: KeyRange first, VelRange second, others middle, Instrument/SampleId last
+    let i: u64 = 0u64
+    while i < gens.len() {
+        if gens[i].gen_oper == .KeyRange {
+            out.push(gens[i])
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < gens.len() {
+        if gens[i].gen_oper == .VelRange {
+            out.push(gens[i])
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < gens.len() {
+        let op: GeneratorType = gens[i].gen_oper
+        if op != .KeyRange && op != .VelRange && op != .Instrument && op != .SampleId {
+            out.push(gens[i])
+        }
+        i += 1u64
+    }
+    if !is_global {
+        out.push(Generator.u16(target_oper, target_id))
+    }
+    out
+}
+
+priv fn copy_mods(mods: [Modulator]) -> Vec<Modulator> {
+    let out: Vec<Modulator> = Vec.with_capacity(mods.len())
+    let i: u64 = 0u64
+    while i < mods.len() {
+        out.push(mods[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Add a Global Zone to instrument `inst_id` (must be added before local zones per SF2 §7.9).
+pub fn Sf2Writer.add_instrument_global_zone(
+    mut w: Sf2Writer,
+    inst_id: u16,
+    gens: [Generator],
+    mods: [Modulator],
+) fails { Sf2Error } {
+    let idx: u64 = inst_id.to_u64()
+    if idx >= w.instruments.len() || !w.instruments[idx].zones.is_empty() {
+        fail .InvalidWriterInput
+    }
+    let ordered: Vec<Generator> = copy_gens_ordered(gens, .SampleId, 0u16, true)
+    let copied_mods: Vec<Modulator> = copy_mods(mods)
+    w.instruments[idx].zones.push(WriterZone {
+        is_global: true,
+        target_id: 0u16,
+        generators: ordered,
+        modulators: copied_mods,
+    })
+}
+
+/// Add a Local Zone referencing `sample_id` to instrument `inst_id`.
+pub fn Sf2Writer.add_instrument_zone(
+    mut w: Sf2Writer,
+    inst_id: u16,
+    sample_id: u16,
+    gens: [Generator],
+    mods: [Modulator],
+) fails { Sf2Error } {
+    let idx: u64 = inst_id.to_u64()
+    if idx >= w.instruments.len() || sample_id.to_u64() >= w.samples.len() {
+        fail .InvalidWriterInput
+    }
+    let ordered: Vec<Generator> = copy_gens_ordered(gens, .SampleId, sample_id, false)
+    let copied_mods: Vec<Modulator> = copy_mods(mods)
+    w.instruments[idx].zones.push(WriterZone {
+        is_global: false,
+        target_id: sample_id,
+        generators: ordered,
+        modulators: copied_mods,
+    })
+}
+
+/// Register a new preset at `(bank, preset)` and return its `preset_idx`.
+pub fn Sf2Writer.add_preset(mut w: Sf2Writer, name: str, bank: u16, preset: u16) -> u16 fails { Sf2Error } {
+    w.add_preset_with_meta(name, bank, preset, 0u32, 0u32, 0u32)?
+}
+
+/// Register a new preset with explicit `library`, `genre`, and `morphology` metadata.
+pub fn Sf2Writer.add_preset_with_meta(
+    mut w: Sf2Writer,
+    name: str,
+    bank: u16,
+    preset: u16,
+    library: u32,
+    genre: u32,
+    morphology: u32,
+) -> u16 fails { Sf2Error } {
+    if w.presets.len() >= 65534u64 {
+        fail .InvalidWriterInput
+    }
+    let id: u16 = w.presets.len().to_u16()
+    w.presets.push(WriterPreset {
+        name: name.clone(),
+        bank,
+        preset,
+        library,
+        genre,
+        morphology,
+        zones: Vec.new(),
+    })
+    id
+}
+
+/// Add a Global Zone to preset `preset_idx` (must be added before local zones per SF2 §7.3).
+pub fn Sf2Writer.add_preset_global_zone(
+    mut w: Sf2Writer,
+    preset_idx: u16,
+    gens: [Generator],
+    mods: [Modulator],
+) fails { Sf2Error } {
+    let idx: u64 = preset_idx.to_u64()
+    if idx >= w.presets.len() || !w.presets[idx].zones.is_empty() {
+        fail .InvalidWriterInput
+    }
+    let ordered: Vec<Generator> = copy_gens_ordered(gens, .Instrument, 0u16, true)
+    let copied_mods: Vec<Modulator> = copy_mods(mods)
+    w.presets[idx].zones.push(WriterZone {
+        is_global: true,
+        target_id: 0u16,
+        generators: ordered,
+        modulators: copied_mods,
+    })
+}
+
+/// Add a Local Zone referencing `inst_id` to preset `preset_idx`.
+pub fn Sf2Writer.add_preset_zone(
+    mut w: Sf2Writer,
+    preset_idx: u16,
+    inst_id: u16,
+    gens: [Generator],
+    mods: [Modulator],
+) fails { Sf2Error } {
+    let idx: u64 = preset_idx.to_u64()
+    if idx >= w.presets.len() || inst_id.to_u64() >= w.instruments.len() {
+        fail .InvalidWriterInput
+    }
+    let ordered: Vec<Generator> = copy_gens_ordered(gens, .Instrument, inst_id, false)
+    let copied_mods: Vec<Modulator> = copy_mods(mods)
+    w.presets[idx].zones.push(WriterZone {
+        is_global: false,
+        target_id: inst_id,
+        generators: ordered,
+        modulators: copied_mods,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Internal Serialization Helpers
+// ---------------------------------------------------------------------------
+
+priv fn push_fourcc(mut dst: std.bytes.Bytes, fourcc: u32) {
+    dst.push_byte(((fourcc >> 24u32) & 0xFFu32).to_u8())
+    dst.push_byte(((fourcc >> 16u32) & 0xFFu32).to_u8())
+    dst.push_byte(((fourcc >> 8u32) & 0xFFu32).to_u8())
+    dst.push_byte((fourcc & 0xFFu32).to_u8())
+}
+
+priv fn push_chunk(mut dst: std.bytes.Bytes, fourcc: u32, payload: [u8]) {
+    push_fourcc(mut dst, fourcc)
+    dst.push_u32_le(payload.len().to_u32())
+    dst.push_bytes(payload)
+    if (payload.len() & 1u64) != 0u64 {
+        dst.push_byte(0u8)
+    }
+}
+
+priv fn push_list(mut dst: std.bytes.Bytes, list_type: u32, body: [u8]) {
+    push_fourcc(mut dst, FOURCC_LIST)
+    dst.push_u32_le((4u64 + body.len()).to_u32())
+    push_fourcc(mut dst, list_type)
+    dst.push_bytes(body)
+    if (body.len() & 1u64) != 0u64 {
+        dst.push_byte(0u8)
+    }
+}
+
+/// Push an SF2 §5 NUL-terminated even-length ASCII `INFO` text sub-chunk.
+priv fn push_info_text(mut dst: std.bytes.Bytes, fourcc: u32, text: str) {
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let raw_len: u64 = raw.len()
+    // Ensure at least 1 NUL byte and an even total byte count per SF2 §5.
+    let nul_count: u64 = if ((raw_len + 1u64) & 1u64) == 0u64 { 1u64 } else { 2u64 }
+    let chunk_len: u64 = raw_len + nul_count
+    push_fourcc(mut dst, fourcc)
+    dst.push_u32_le(chunk_len.to_u32())
+    dst.push_bytes(raw.view_of())
+    let k: u64 = 0u64
+    while k < nul_count {
+        dst.push_byte(0u8)
+        k += 1u64
+    }
+}
+
+priv fn push_fixed_name20(mut dst: std.bytes.Bytes, text: str) {
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let copy_len: u64 = if raw.len() < 19u64 { raw.len() } else { 19u64 }
+    let i: u64 = 0u64
+    while i < copy_len {
+        dst.push_byte(raw[i])
+        i += 1u64
+    }
+    while i < SF2_NAME_LEN {
+        dst.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+priv fn push_modulator(mut dst: std.bytes.Bytes, m: Modulator) {
+    dst.push_u16_le(m.src_oper.to_raw())
+    dst.push_u16_le(m.dest_oper.to_raw())
+    dst.push_u16_le(m.amount.to_u16())
+    dst.push_u16_le(m.amt_src_oper.to_raw())
+    dst.push_u16_le(m.trans_oper.to_raw())
+}
+
+priv fn push_generator(mut dst: std.bytes.Bytes, g: Generator) {
+    dst.push_u16_le(g.gen_oper.to_raw())
+    dst.push_u16_le(g.amount.to_raw_u16())
+}
+
+/// Serialize the complete canonical SoundFont 2.01 / 2.04 `.sf2` RIFF `sfbk` bank.
+pub fn Sf2Writer.finish(w: Sf2Writer) -> Vec<u8> fails { Sf2Error } {
+    // 1. Build LIST(INFO) body
+    let info_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_fourcc(mut info_body, FOURCC_IFIL)
+    info_body.push_u32_le(4u32)
+    info_body.push_u16_le(w.version.major)
+    info_body.push_u16_le(w.version.minor)
+
+    push_info_text(mut info_body, FOURCC_ISNG, w.sound_engine)
+    push_info_text(mut info_body, FOURCC_INAM, w.bank_name)
+
+    if w.rom_name is .Some(v) {
+        push_info_text(mut info_body, FOURCC_IROM, v)
+    }
+    if w.rom_version is .Some(rv) {
+        push_fourcc(mut info_body, FOURCC_IVER)
+        info_body.push_u32_le(4u32)
+        info_body.push_u16_le(rv.major)
+        info_body.push_u16_le(rv.minor)
+    }
+    if w.creation_date is .Some(v) {
+        push_info_text(mut info_body, FOURCC_ICRD, v)
+    }
+    if w.engineers is .Some(v) {
+        push_info_text(mut info_body, FOURCC_IENG, v)
+    }
+    if w.product is .Some(v) {
+        push_info_text(mut info_body, FOURCC_IPRD, v)
+    }
+    if w.copyright is .Some(v) {
+        push_info_text(mut info_body, FOURCC_ICOP, v)
+    }
+    if w.comments is .Some(v) {
+        push_info_text(mut info_body, FOURCC_ICMT, v)
+    }
+    if w.software is .Some(v) {
+        push_info_text(mut info_body, FOURCC_ISFT, v)
+    }
+
+    // 2. Build LIST(sdta) body
+    let sdta_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    if w.smpl.len() > 0u64 {
+        push_chunk(mut sdta_body, FOURCC_SMPL, w.smpl.view_of())
+        if w.has_24bit && w.version.supports_24bit() {
+            push_chunk(mut sdta_body, FOURCC_SM24, w.sm24.view_of())
+        }
+    }
+
+    // 3. Build LIST(pdta) sub-chunks (all 9 Hydra tables + terminal sentinels)
+    let phdr: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pbag: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pmod: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pgen: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    let pbag_cursor: u64 = 0u64
+    let pmod_cursor: u64 = 0u64
+    let pgen_cursor: u64 = 0u64
+
+    let pi: u64 = 0u64
+    while pi < w.presets.len() {
+        if pbag_cursor > 65535u64 {
+            fail .InvalidWriterInput
+        }
+        push_fixed_name20(mut phdr, w.presets[pi].name)
+        phdr.push_u16_le(w.presets[pi].preset)
+        phdr.push_u16_le(w.presets[pi].bank)
+        phdr.push_u16_le(pbag_cursor.to_u16())
+        phdr.push_u32_le(w.presets[pi].library)
+        phdr.push_u32_le(w.presets[pi].genre)
+        phdr.push_u32_le(w.presets[pi].morphology)
+
+        let zi: u64 = 0u64
+        while zi < w.presets[pi].zones.len() {
+            if pgen_cursor > 65535u64 || pmod_cursor > 65535u64 {
+                fail .InvalidWriterInput
+            }
+            pbag.push_u16_le(pgen_cursor.to_u16())
+            pbag.push_u16_le(pmod_cursor.to_u16())
+            pbag_cursor += 1u64
+
+            let gi: u64 = 0u64
+            while gi < w.presets[pi].zones[zi].generators.len() {
+                push_generator(mut pgen, w.presets[pi].zones[zi].generators[gi])
+                pgen_cursor += 1u64
+                gi += 1u64
+            }
+            let mi: u64 = 0u64
+            while mi < w.presets[pi].zones[zi].modulators.len() {
+                let m: Modulator = w.presets[pi].zones[zi].modulators[mi]
+                if m.dest_oper.to_raw() > 60u16 {
+                    fail .InvalidWriterInput
+                }
+                push_modulator(mut pmod, m)
+                pmod_cursor += 1u64
+                mi += 1u64
+            }
+            zi += 1u64
+        }
+        pi += 1u64
+    }
+    if pbag_cursor > 65535u64 || pgen_cursor > 65535u64 || pmod_cursor > 65535u64 {
+        fail .InvalidWriterInput
+    }
+    // Terminal EOP / pbag / pmod / pgen
+    push_fixed_name20(mut phdr, "EOP")
+    phdr.push_u16_le(0u16)
+    phdr.push_u16_le(0u16)
+    phdr.push_u16_le(pbag_cursor.to_u16())
+    phdr.push_u32_le(0u32)
+    phdr.push_u32_le(0u32)
+    phdr.push_u32_le(0u32)
+
+    pbag.push_u16_le(pgen_cursor.to_u16())
+    pbag.push_u16_le(pmod_cursor.to_u16())
+
+    pmod.push_u16_le(0u16)
+    pmod.push_u16_le(0u16)
+    pmod.push_u16_le(0u16)
+    pmod.push_u16_le(0u16)
+    pmod.push_u16_le(0u16)
+
+    pgen.push_u16_le(0u16)
+    pgen.push_u16_le(0u16)
+
+    // Instrument tables
+    let inst: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ibag: std.bytes.Bytes = std.bytes.Bytes.new()
+    let imod: std.bytes.Bytes = std.bytes.Bytes.new()
+    let igen: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    let ibag_cursor: u64 = 0u64
+    let imod_cursor: u64 = 0u64
+    let igen_cursor: u64 = 0u64
+
+    let ii: u64 = 0u64
+    while ii < w.instruments.len() {
+        if ibag_cursor > 65535u64 {
+            fail .InvalidWriterInput
+        }
+        push_fixed_name20(mut inst, w.instruments[ii].name)
+        inst.push_u16_le(ibag_cursor.to_u16())
+
+        let zi: u64 = 0u64
+        while zi < w.instruments[ii].zones.len() {
+            if igen_cursor > 65535u64 || imod_cursor > 65535u64 {
+                fail .InvalidWriterInput
+            }
+            ibag.push_u16_le(igen_cursor.to_u16())
+            ibag.push_u16_le(imod_cursor.to_u16())
+            ibag_cursor += 1u64
+
+            let gi: u64 = 0u64
+            while gi < w.instruments[ii].zones[zi].generators.len() {
+                push_generator(mut igen, w.instruments[ii].zones[zi].generators[gi])
+                igen_cursor += 1u64
+                gi += 1u64
+            }
+            let mi: u64 = 0u64
+            while mi < w.instruments[ii].zones[zi].modulators.len() {
+                let m: Modulator = w.instruments[ii].zones[zi].modulators[mi]
+                if m.dest_oper.to_raw() > 60u16 {
+                    fail .InvalidWriterInput
+                }
+                push_modulator(mut imod, m)
+                imod_cursor += 1u64
+                mi += 1u64
+            }
+            zi += 1u64
+        }
+        ii += 1u64
+    }
+    if ibag_cursor > 65535u64 || igen_cursor > 65535u64 || imod_cursor > 65535u64 {
+        fail .InvalidWriterInput
+    }
+    // Terminal EOI / ibag / imod / igen
+    push_fixed_name20(mut inst, "EOI")
+    inst.push_u16_le(ibag_cursor.to_u16())
+
+    ibag.push_u16_le(igen_cursor.to_u16())
+    ibag.push_u16_le(imod_cursor.to_u16())
+
+    imod.push_u16_le(0u16)
+    imod.push_u16_le(0u16)
+    imod.push_u16_le(0u16)
+    imod.push_u16_le(0u16)
+    imod.push_u16_le(0u16)
+
+    igen.push_u16_le(0u16)
+    igen.push_u16_le(0u16)
+
+    // Sample headers + terminal EOS
+    let shdr: std.bytes.Bytes = std.bytes.Bytes.new()
+    let si: u64 = 0u64
+    while si < w.samples.len() {
+        push_fixed_name20(mut shdr, w.samples[si].name)
+        shdr.push_u32_le(w.samples[si].start)
+        shdr.push_u32_le(w.samples[si].end)
+        shdr.push_u32_le(w.samples[si].start_loop)
+        shdr.push_u32_le(w.samples[si].end_loop)
+        shdr.push_u32_le(w.samples[si].sample_rate)
+        shdr.push_byte(w.samples[si].original_pitch)
+        shdr.push_byte(w.samples[si].pitch_correction.to_u8())
+        shdr.push_u16_le(w.samples[si].sample_link)
+        shdr.push_u16_le(w.samples[si].sample_type.to_raw())
+        si += 1u64
+    }
+    push_fixed_name20(mut shdr, "EOS")
+    shdr.push_u32_le(0u32)
+    shdr.push_u32_le(0u32)
+    shdr.push_u32_le(0u32)
+    shdr.push_u32_le(0u32)
+    shdr.push_u32_le(0u32)
+    shdr.push_byte(0u8)
+    shdr.push_byte(0u8)
+    shdr.push_u16_le(0u16)
+    shdr.push_u16_le(0u16)
+
+    let pdta_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_chunk(mut pdta_body, FOURCC_PHDR, phdr.view_of())
+    push_chunk(mut pdta_body, FOURCC_PBAG, pbag.view_of())
+    push_chunk(mut pdta_body, FOURCC_PMOD, pmod.view_of())
+    push_chunk(mut pdta_body, FOURCC_PGEN, pgen.view_of())
+    push_chunk(mut pdta_body, FOURCC_INST, inst.view_of())
+    push_chunk(mut pdta_body, FOURCC_IBAG, ibag.view_of())
+    push_chunk(mut pdta_body, FOURCC_IMOD, imod.view_of())
+    push_chunk(mut pdta_body, FOURCC_IGEN, igen.view_of())
+    push_chunk(mut pdta_body, FOURCC_SHDR, shdr.view_of())
+
+    // 4. Assemble root RIFF(sfbk)
+    let lists: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_list(mut lists, FOURCC_INFO, info_body.view_of())
+    push_list(mut lists, FOURCC_SDTA, sdta_body.view_of())
+    push_list(mut lists, FOURCC_PDTA, pdta_body.view_of())
+
+    let total_riff_payload: u64 = checked_add_u64(4u64, lists.len())?
+    if total_riff_payload > RIFF_MAX_SIZE {
+        fail .IntegerOverflow
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + total_riff_payload)
+    push_fourcc(mut out, FOURCC_RIFF)
+    out.push_u32_le(total_riff_payload.to_u32())
+    push_fourcc(mut out, FOURCC_SFBK)
+    out.push_bytes(lists.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}

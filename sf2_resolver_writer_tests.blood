@@ -1,0 +1,398 @@
+/// Unit tests for `SoundFont` owned model, SF2 §7.3/§7.9 global vs local zone resolution,
+/// `keyRange`/`velRange` split & velocity layering, SF2 §8.1.3/§9.4 additive preset-over-
+/// instrument generator inheritance, zero-alloc `Sf2View.resolve_zones_into` parity, and
+/// canonical `Sf2Writer` round-trips & input validation.
+namespace soundfont_sf2
+
+priv fn build_multi_zone_synth_bank() -> Vec<u8> fails { Sf2Error } {
+    let w: Sf2Writer = Sf2Writer.new("Synth Split Bank")
+    w.set_sound_engine("EMU10K1")
+    w.set_software("soundfont_sf2 test")
+
+    let w_low: [i16; 16] = [
+        0i16, 4000i16, 8000i16, 12000i16, 16000i16, 12000i16, 8000i16, 4000i16,
+        0i16, -4000i16, -8000i16, -12000i16, -16000i16, -12000i16, -8000i16, -4000i16,
+    ]
+    let w_hi_soft: [i16; 8] = [100i16, 200i16, 300i16, 200i16, 100i16, -100i16, -200i16, -100i16]
+    let w_hi_hard: [i16; 8] = [5000i16, 10000i16, 15000i16, 10000i16, 5000i16, -5000i16, -10000i16, -5000i16]
+    let w_kick: [i16; 8] = [20000i16, 15000i16, 9000i16, 4000i16, 1000i16, -1000i16, -500i16, 0i16]
+
+    let s_low: u16 = w.add_sample("BassLow", w_low, 0u32, 16u32, 44100u32, 36u8, 0i8, 0u16, .Mono)?
+    let s_soft: u16 = w.add_sample("LeadSoft", w_hi_soft, 0u32, 8u32, 44100u32, 72u8, 0i8, 0u16, .Mono)?
+    let s_hard: u16 = w.add_sample("LeadHard", w_hi_hard, 0u32, 8u32, 44100u32, 72u8, 0i8, 0u16, .Mono)?
+    let s_kick: u16 = w.add_sample("DrumKick", w_kick, 0u32, 0u32, 44100u32, 36u8, 0i8, 0u16, .Mono)?
+
+    // Instrument 0: Multi-layer Bass + Velocity-split Lead with Global Zone
+    let i_split: u16 = w.add_instrument("SplitInst")?
+    w.add_instrument_global_zone(
+        i_split,
+        [
+            Generator.i16(.InitialFilterFc, 8000i16),
+            Generator.i16(.AttackVolEnv, -6000i16),
+            Generator.i16(.ReleaseVolEnv, -2000i16),
+            Generator.i16(.Pan, -100i16),
+            Generator.i16(.SampleModes, 1i16),
+        ],
+        [default_mod_vel_to_attenuation()],
+    )?
+    // Local zone 0: Bass keys 24..=59, all velocities; overrides InitialFilterFc + StartAddrsOffset
+    w.add_instrument_zone(
+        i_split,
+        s_low,
+        [
+            Generator.i16(.InitialFilterFc, 6000i16), // intentionally passed before KeyRange to test writer ordering!
+            Generator.key_range(24u8, 59u8),
+            Generator.i16(.StartAddrsOffset, 4i16),
+            Generator.i16(.StartAddrsCoarseOffset, 1i16),
+            Generator.i16(.OverridingRootKey, 40i16),
+        ],
+        [],
+    )?
+    // Local zone 1: Lead soft (keys 60..=96, vel 1..=79)
+    w.add_instrument_zone(
+        i_split,
+        s_soft,
+        [
+            Generator.key_range(60u8, 96u8),
+            Generator.vel_range(1u8, 79u8),
+            Generator.i16(.Pan, 250i16),
+        ],
+        [],
+    )?
+    // Local zone 2: Lead hard (keys 60..=96, vel 64..=127 -> overlaps 64..=79 for dual-layer test!)
+    w.add_instrument_zone(
+        i_split,
+        s_hard,
+        [
+            Generator.key_range(60u8, 96u8),
+            Generator.vel_range(64u8, 127u8),
+            Generator.i16(.Pan, -250i16),
+            Generator.i16(.CoarseTune, 12i16),
+        ],
+        [],
+    )?
+
+    // Instrument 1: Drum Kit
+    let i_drum: u16 = w.add_instrument("DrumKit")?
+    w.add_instrument_zone(
+        i_drum,
+        s_kick,
+        [
+            Generator.key_range(36u8, 36u8),
+            Generator.i16(.ExclusiveClass, 1i16),
+            Generator.i16(.SampleModes, 0i16),
+        ],
+        [],
+    )?
+
+    // Preset 0 (Bank 0, Program 5): Preset Global + Local zone with additive generators + forbidden preset gen
+    let p_main: u16 = w.add_preset("MainSplit", 0u16, 5u16)?
+    w.add_preset_global_zone(
+        p_main,
+        [
+            Generator.i16(.InitialFilterFc, 1000i16),   // additive: +1000
+            Generator.i16(.AttackVolEnv, 500i16),       // additive: +500 (overridden in local below)
+            Generator.i16(.ReverbEffectsSend, 300i16),  // additive: +300
+            Generator.i16(.StartAddrsOffset, 999i16),   // FORBIDDEN at preset level -> must be ignored!
+            Generator.i16(.OverridingRootKey, 12i16),   // FORBIDDEN at preset level -> must be ignored!
+        ],
+        [],
+    )?
+    w.add_preset_zone(
+        p_main,
+        i_split,
+        [
+            Generator.key_range(30u8, 90u8),
+            Generator.vel_range(10u8, 120u8),
+            Generator.i16(.AttackVolEnv, -1000i16), // overrides preset global +500 with -1000!
+            Generator.i16(.Pan, 50i16),             // additive on top of instrument Pan
+        ],
+        [],
+    )?
+
+    // Preset 1 (Bank 128, Program 0): Percussion
+    let p_drum: u16 = w.add_preset("Standard Kit", 128u16, 0u16)?
+    w.add_preset_zone(p_drum, i_drum, [], [])?
+
+    w.finish()?
+}
+
+test "zone_resolver_global_local_inheritance_and_additive_preset" {
+    let raw: Vec<u8> = build_multi_zone_synth_bank()?
+    let sf: SoundFont = SoundFont.parse(raw.view_of())?
+    let view: Sf2View = Sf2View.parse(raw.view_of())?
+
+    // Check preset lookup & global zone separation
+    let .Some(p0) = sf.find_preset(0u16, 5u16) else { assert false; return }
+    assert p0.header.name == "MainSplit"
+    assert p0.global_zone.is_some()
+    assert p0.zones.len() == 1u64
+
+    // Query Bass zone: key 48 (in preset 30..=90 AND inst 24..=59), vel 80 (in preset 10..=120)
+    let zones: Vec<ResolvedZone> = sf.resolve_zones(0u16, 5u16, 48u8, 80u8)?
+    assert zones.len() == 1u64
+    let z: ResolvedZone = zones[0u64]
+    assert z.instrument_index == 0u16
+    assert z.sample_index == 0u16
+    // Effective intersected ranges: key (30..=90) ∩ (24..=59) = 30..=59
+    assert z.key_range == GeneratorRange { lo: 30u8, hi: 59u8 }
+    assert z.vel_range == GeneratorRange { lo: 10u8, hi: 120u8 }
+
+    // InitialFilterFc: inst local (6000, overrides inst global 8000) + preset global (+1000) = 7000
+    assert z.get(.InitialFilterFc) == 7000i32
+    // AttackVolEnv: inst global (-6000) + preset local (-1000, overrides preset global +500) = -7000
+    assert z.get(.AttackVolEnv) == -7000i32
+    // ReleaseVolEnv: inst global (-2000), untouched by preset -> -2000
+    assert z.get(.ReleaseVolEnv) == -2000i32
+    // Pan: inst global (-100) + preset local (+50) = -50
+    assert z.get(.Pan) == -50i32
+    // ReverbEffectsSend: default (0) + preset global (+300) = 300
+    assert z.get(.ReverbEffectsSend) == 300i32
+    // ScaleTuning untouched -> SF2 §8.1.3 default 100
+    assert z.get(.ScaleTuning) == 100i32
+    // StartAddrsOffset: preset's 999 MUST be ignored; inst local 4 + 1*32768 = 32772
+    assert z.get(.StartAddrsOffset) == 4i32
+    assert z.sample_start_offset() == 32772i64
+    // OverridingRootKey: preset's 12 MUST be ignored; inst local 40 wins over shdr orig_pitch 36
+    assert z.effective_root_key(36u8) == 40u8
+    // SampleModes inherited from inst global = 1
+    assert z.sample_mode() == 1u16
+
+    // Verify 100% bit-exact parity with zero-alloc Sf2View.resolve_zones_into
+    let stack_out: [ResolvedZone; 4] = [ResolvedZone.empty(); 4]
+    let n_zero: u64 = view.resolve_zones_into(0u16, 5u16, 48u8, 80u8, mut stack_out)?
+    assert n_zero == 1u64
+    assert stack_out[0u64] == z
+}
+
+test "zone_resolver_velocity_overlap_dual_layer_and_range_misses" {
+    let raw: Vec<u8> = build_multi_zone_synth_bank()?
+    let sf: SoundFont = SoundFont.parse(raw.view_of())?
+    let view: Sf2View = Sf2View.parse(raw.view_of())?
+
+    // Key 72, vel 70 -> hits BOTH LeadSoft (vel 1..=79) AND LeadHard (vel 64..=127)!
+    let layers: Vec<ResolvedZone> = sf.resolve_zones(0u16, 5u16, 72u8, 70u8)?
+    assert layers.len() == 2u64
+    assert layers[0u64].sample_index == 1u16
+    assert layers[1u64].sample_index == 2u16
+    // LeadSoft: inst global filter (8000) + preset global (+1000) = 9000; Pan: 250 + 50 = 300
+    assert layers[0u64].get(.InitialFilterFc) == 9000i32
+    assert layers[0u64].get(.Pan) == 300i32
+    // LeadHard: Pan: -250 + 50 = -200; CoarseTune = 12
+    assert layers[1u64].get(.Pan) == -200i32
+    assert layers[1u64].get(.CoarseTune) == 12i32
+    // Effective vel ranges: (10..=120) ∩ (1..=79) = 10..=79; (10..=120) ∩ (64..=127) = 64..=120
+    assert layers[0u64].vel_range == GeneratorRange { lo: 10u8, hi: 79u8 }
+    assert layers[1u64].vel_range == GeneratorRange { lo: 64u8, hi: 120u8 }
+
+    // BufferTooSmall when output array only holds 1 slot for 2 matched zones
+    let tiny: [ResolvedZone; 1] = [ResolvedZone.empty(); 1]
+    let r_small: Result<u64, Sf2Error> = try { view.resolve_zones_into(0u16, 5u16, 72u8, 70u8, mut tiny)? }
+    assert r_small is .Err(.BufferTooSmall { needed: 2u64, available: 1u64 })
+
+    // Key 28 -> outside preset range 30..=90 -> 0 zones
+    let miss_key: Vec<ResolvedZone> = sf.resolve_zones(0u16, 5u16, 28u8, 80u8)?
+    assert miss_key.is_empty()
+
+    // Vel 5 -> outside preset velRange 10..=120 -> 0 zones
+    let miss_vel: Vec<ResolvedZone> = sf.resolve_zones(0u16, 5u16, 60u8, 5u8)?
+    assert miss_vel.is_empty()
+
+    // Percussion bank 128 preset 0 key 36 hits kick, key 37 misses
+    let drum_hit: Vec<ResolvedZone> = sf.resolve_zones(128u16, 0u16, 36u8, 100u8)?
+    assert drum_hit.len() == 1u64
+    assert drum_hit[0u64].sample_index == 3u16
+    assert drum_hit[0u64].get(.ExclusiveClass) == 1i32
+    assert drum_hit[0u64].effective_root_key(36u8) == 36u8
+
+    let drum_miss: Vec<ResolvedZone> = sf.resolve_zones(128u16, 0u16, 37u8, 100u8)?
+    assert drum_miss.is_empty()
+}
+
+test "zone_resolver_error_paths_preset_not_found_and_midi_oob" {
+    let raw: Vec<u8> = build_multi_zone_synth_bank()?
+    let sf: SoundFont = SoundFont.parse(raw.view_of())?
+
+    let r1: Result<Vec<ResolvedZone>, Sf2Error> = try { sf.resolve_zones(0u16, 99u16, 60u8, 100u8)? }
+    assert r1 is .Err(.PresetNotFound { bank: 0u16, preset: 99u16 })
+
+    let r2: Result<Vec<ResolvedZone>, Sf2Error> = try { sf.resolve_zones(0u16, 5u16, 128u8, 100u8)? }
+    assert r2 is .Err(.InvalidMidiValue { value: 128u8 })
+
+    let r3: Result<Vec<ResolvedZone>, Sf2Error> = try { sf.resolve_zones(0u16, 5u16, 60u8, 200u8)? }
+    assert r3 is .Err(.InvalidMidiValue { value: 200u8 })
+}
+
+test "writer_canonical_generator_ordering" {
+    let raw: Vec<u8> = build_multi_zone_synth_bank()?
+    let v: Sf2View = Sf2View.parse(raw.view_of())?
+
+    // In build_multi_zone_synth_bank, instrument 0 local zone 0 passed InitialFilterFc BEFORE KeyRange;
+    // Sf2Writer must place KeyRange first and SampleId last per SF2 §7.9!
+    let zit: ZoneIter = v.instrument_zones(0u32)
+    let .Some(_) = zit.next() else { assert false; return } // skip global zone
+    let .Some(z0) = zit.next() else { assert false; return }
+    let git: GeneratorIter = z0.generators()
+    let .Some(first_g) = git.next() else { assert false; return }
+    assert first_g.gen_oper == .KeyRange
+
+    let last_op: GeneratorType = first_g.gen_oper
+    loop {
+        let .Some(g) = git.next() else { break }
+        last_op = g.gen_oper
+    }
+    assert last_op == .SampleId
+}
+
+test "writer_empty_bank_roundtrip" {
+    let w: Sf2Writer = Sf2Writer.new("Empty Bank")
+    w.clear_software()
+    let raw: Vec<u8> = w.finish()?
+
+    let v: Sf2View = Sf2View.parse(raw.view_of())?
+    assert v.preset_count() == 0u32
+    assert v.instrument_count() == 0u32
+    assert v.sample_count() == 0u32
+    assert !v.has_smpl()
+    let info: InfoView = v.info()?
+    assert bytes_eq(info.bank_name(), std.bytes.of_str("Empty Bank").view_of())
+    assert info.software().is_none()
+
+    let sf: SoundFont = SoundFont.parse(raw.view_of())?
+    assert sf.presets.is_empty()
+    assert sf.instruments.is_empty()
+    assert sf.sample_headers.is_empty()
+}
+
+test "writer_mixed_16bit_then_24bit_backfill_roundtrip" {
+    let w: Sf2Writer = Sf2Writer.new("Mixed 16/24 Bank")
+    let s0: u16 = w.add_sample("S16", [100i16, -200i16], 0u32, 2u32, 44100u32, 60u8, 0i8, 0u16, .Mono)?
+    let s1: u16 = w.add_sample_24("S24", [300i16, -400i16], [0x5Au8, 0xA5u8], 0u32, 2u32, 44100u32, 64u8, 0i8, 0u16, .Mono)?
+    let i0: u16 = w.add_instrument("Dual")?
+    w.add_instrument_zone(i0, s0, [Generator.key_range(0u8, 63u8)], [])?
+    w.add_instrument_zone(i0, s1, [Generator.key_range(64u8, 127u8)], [])?
+    let p0: u16 = w.add_preset("DualPreset", 0u16, 0u16)?
+    w.add_preset_zone(p0, i0, [], [])?
+
+    let raw: Vec<u8> = w.finish()?
+    let v: Sf2View = Sf2View.parse(raw.view_of())?
+    // Adding a 24-bit sample automatically upgraded ifil to 2.4 and backfilled S16 with 0 LSB
+    assert v.version == SoundFontVersion.v204()
+    assert v.has_valid_sm24()
+    assert v.sample_point_count() == 96u32 // (2+46) + (2+46)
+
+    let .Some(sh0) = v.sample_header_at(0u32) else { assert false; return }
+    let p0_it: SamplePcmIter = v.sample_pcm(sh0)
+    assert p0_it.next_i24() == .Some(100i32 << 8i32)
+    assert p0_it.next_i24() == .Some(-200i32 << 8i32)
+
+    let .Some(sh1) = v.sample_header_at(1u32) else { assert false; return }
+    let p1_it: SamplePcmIter = v.sample_pcm(sh1)
+    assert p1_it.next_i24() == .Some((300i32 << 8i32) | 0x5Ai32)
+    assert p1_it.next_i24() == .Some((-400i32 << 8i32) | 0xA5i32)
+}
+
+test "writer_rejects_invalid_inputs" {
+    let w: Sf2Writer = Sf2Writer.new("BadWriter")
+
+    // Loop end > sample len
+    let r1: Result<u16, Sf2Error> = try { w.add_sample("S", [1i16, 2i16], 0u32, 5u32, 44100u32, 60u8, 0i8, 0u16, .Mono)? }
+    assert r1 is .Err(.InvalidWriterInput)
+
+    // Loop start > loop end
+    let r2: Result<u16, Sf2Error> = try { w.add_sample("S", [1i16, 2i16], 2u32, 1u32, 44100u32, 60u8, 0i8, 0u16, .Mono)? }
+    assert r2 is .Err(.InvalidWriterInput)
+
+    // Mismatched pcm16 and lsb8 length
+    let r3: Result<u16, Sf2Error> = try { w.add_sample_24("S", [1i16, 2i16], [0u8], 0u32, 2u32, 44100u32, 60u8, 0i8, 0u16, .Mono)? }
+    assert r3 is .Err(.InvalidWriterInput)
+
+    let s0: u16 = w.add_sample("S0", [1i16, 2i16], 0u32, 2u32, 44100u32, 60u8, 0i8, 0u16, .Mono)?
+    let i0: u16 = w.add_instrument("I0")?
+    // Non-existent sample_id
+    let r4: Result<(), Sf2Error> = try { w.add_instrument_zone(i0, 99u16, [], [])? }
+    assert r4 is .Err(.InvalidWriterInput)
+
+    // Add local zone first, then global zone must fail
+    w.add_instrument_zone(i0, s0, [], [])?
+    let r5: Result<(), Sf2Error> = try { w.add_instrument_global_zone(i0, [], [])? }
+    assert r5 is .Err(.InvalidWriterInput)
+
+    // Non-existent instrument_id in preset zone
+    let p0: u16 = w.add_preset("P0", 0u16, 0u16)?
+    let r6: Result<(), Sf2Error> = try { w.add_preset_zone(p0, 99u16, [], [])? }
+    assert r6 is .Err(.InvalidWriterInput)
+}
+
+test "resolved_zone_coarse_and_fine_address_offset_helpers" {
+    let w: Sf2Writer = Sf2Writer.new("Offsets")
+    let s0: u16 = w.add_sample("S", [0i16; 8], 2u32, 6u32, 44100u32, 60u8, 0i8, 0u16, .Mono)?
+    let i0: u16 = w.add_instrument("I")?
+    w.add_instrument_zone(
+        i0,
+        s0,
+        [
+            Generator.i16(.StartAddrsOffset, 100i16),
+            Generator.i16(.StartAddrsCoarseOffset, 2i16),
+            Generator.i16(.EndAddrsOffset, -50i16),
+            Generator.i16(.EndAddrsCoarseOffset, -1i16),
+            Generator.i16(.StartloopAddrsOffset, 10i16),
+            Generator.i16(.StartloopAddrsCoarseOffset, 3i16),
+            Generator.i16(.EndloopAddrsOffset, -20i16),
+            Generator.i16(.EndloopAddrsCoarseOffset, -2i16),
+            Generator.i16(.SampleModes, 3i16),
+        ],
+        [],
+    )?
+    let p0: u16 = w.add_preset("P", 0u16, 0u16)?
+    w.add_preset_zone(p0, i0, [], [])?
+    let raw: Vec<u8> = w.finish()?
+
+    let sf: SoundFont = SoundFont.parse(raw.view_of())?
+    let zs: Vec<ResolvedZone> = sf.resolve_zones(0u16, 0u16, 60u8, 100u8)?
+    assert zs.len() == 1u64
+    assert zs[0u64].sample_start_offset() == 65636i64
+    assert zs[0u64].sample_end_offset() == -32818i64
+    assert zs[0u64].loop_start_offset() == 98314i64
+    assert zs[0u64].loop_end_offset() == -65556i64
+    assert zs[0u64].sample_mode() == 3u16
+    assert zs[0u64].generators.is_explicit(.SampleModes)
+    assert !zs[0u64].generators.is_explicit(.ChorusEffectsSend)
+}
+
+test "zone_resolver_multi_bank_lookup_and_no_global_zones" {
+    let w: Sf2Writer = Sf2Writer.new("MultiBank")
+    let s0: u16 = w.add_sample("ToneA", [1000i16, -1000i16, 500i16, -500i16], 0u32, 4u32, 44100u32, 60u8, 0i8, 0u16, .Mono)?
+    let s1: u16 = w.add_sample("ToneB", [2000i16, -2000i16, 800i16, -800i16], 0u32, 4u32, 44100u32, 69u8, 0i8, 0u16, .Mono)?
+    let i0: u16 = w.add_instrument("InstA")?
+    w.add_instrument_zone(i0, s0, [Generator.i16(.FineTune, 15i16)], [])?
+    let i1: u16 = w.add_instrument("InstB")?
+    w.add_instrument_zone(i1, s1, [Generator.i16(.FineTune, -25i16)], [])?
+
+    // Same program 0 in bank 0 and bank 1, plus program 1 in bank 0
+    let p_b0p0: u16 = w.add_preset("Bank0Prog0", 0u16, 0u16)?
+    w.add_preset_zone(p_b0p0, i0, [], [])?
+    let p_b1p0: u16 = w.add_preset("Bank1Prog0", 1u16, 0u16)?
+    w.add_preset_zone(p_b1p0, i1, [Generator.i16(.FineTune, 10i16)], [])?
+    let p_b0p1: u16 = w.add_preset("Bank0Prog1", 0u16, 1u16)?
+    w.add_preset_zone(p_b0p1, i1, [], [])?
+    let raw: Vec<u8> = w.finish()?
+
+    let sf: SoundFont = SoundFont.parse(raw.view_of())?
+    let v: Sf2View = Sf2View.parse(raw.view_of())?
+    assert sf.presets.len() == 3u64
+
+    let z0: Vec<ResolvedZone> = sf.resolve_zones(0u16, 0u16, 60u8, 100u8)?
+    assert z0.len() == 1u64 && z0[0u64].sample_index == 0u16 && z0[0u64].get(.FineTune) == 15i32
+
+    let z1: Vec<ResolvedZone> = sf.resolve_zones(1u16, 0u16, 60u8, 100u8)?
+    // FineTune: inst (-25) + preset (+10) = -15
+    assert z1.len() == 1u64 && z1[0u64].sample_index == 1u16 && z1[0u64].get(.FineTune) == -15i32
+
+    let z2: Vec<ResolvedZone> = sf.resolve_zones(0u16, 1u16, 60u8, 100u8)?
+    assert z2.len() == 1u64 && z2[0u64].sample_index == 1u16 && z2[0u64].get(.FineTune) == -25i32
+
+    // Verify zero-alloc view finds exact same presets
+    let .Some(ph1) = v.find_preset(1u16, 0u16) else { assert false; return }
+    assert bytes_eq(ph1.name, std.bytes.of_str("Bank1Prog0").view_of())
+}

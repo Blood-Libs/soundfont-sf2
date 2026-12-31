@@ -1,0 +1,269 @@
+/// Zero-allocation error taxonomy (`Sf2Error`), SoundFont 2.01/2.04 RIFF `sfbk` FourCC
+/// constants, Hydra record byte sizes, little-endian decoders, checked arithmetic, and
+/// zero-copy NUL-terminated string helpers shared across `soundfont_sf2`.
+namespace soundfont_sf2
+
+// ---------------------------------------------------------------------------
+// RIFF & SoundFont 2.01 / 2.04 FourCC Constants (big-endian packed u32)
+// ---------------------------------------------------------------------------
+
+/// Pack 4 ASCII bytes into a canonical FourCC `u32` (`(b0<<24)|(b1<<16)|(b2<<8)|b3`).
+@inline(always)
+pub fn fourcc_of(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
+    (b0.to_u32() << 24u32) | (b1.to_u32() << 16u32) | (b2.to_u32() << 8u32) | b3.to_u32()
+}
+
+/// Level 0 RIFF framing chunks.
+pub const FOURCC_RIFF: u32 = 0x5249_4646u32 // "RIFF"
+pub const FOURCC_LIST: u32 = 0x4C49_5354u32 // "LIST"
+pub const FOURCC_SFBK: u32 = 0x7366_626Bu32 // "sfbk"
+
+/// Level 1 SoundFont LIST types.
+pub const FOURCC_INFO: u32 = 0x494E_464Fu32 // "INFO"
+pub const FOURCC_SDTA: u32 = 0x7364_7461u32 // "sdta"
+pub const FOURCC_PDTA: u32 = 0x7064_7461u32 // "pdta"
+
+/// Level 2 INFO sub-chunk identifiers (SF2 §5).
+pub const FOURCC_IFIL: u32 = 0x6966_696Cu32 // "ifil"
+pub const FOURCC_ISNG: u32 = 0x6973_6E67u32 // "isng"
+pub const FOURCC_INAM: u32 = 0x494E_414Du32 // "INAM"
+pub const FOURCC_IROM: u32 = 0x6972_6F6Du32 // "irom"
+pub const FOURCC_IVER: u32 = 0x6976_6572u32 // "iver"
+pub const FOURCC_ICRD: u32 = 0x4943_5244u32 // "ICRD"
+pub const FOURCC_IENG: u32 = 0x4945_4E47u32 // "IENG"
+pub const FOURCC_IPRD: u32 = 0x4950_5244u32 // "IPRD"
+pub const FOURCC_ICOP: u32 = 0x4943_4F50u32 // "ICOP"
+pub const FOURCC_ICMT: u32 = 0x4943_4D54u32 // "ICMT"
+pub const FOURCC_ISFT: u32 = 0x4953_4654u32 // "ISFT"
+
+/// Level 2 sdta sub-chunk identifiers (SF2 §6).
+pub const FOURCC_SMPL: u32 = 0x736D_706Cu32 // "smpl"
+pub const FOURCC_SM24: u32 = 0x736D_3234u32 // "sm24"
+
+/// Level 2 pdta (Hydra) sub-chunk identifiers (SF2 §7).
+pub const FOURCC_PHDR: u32 = 0x7068_6472u32 // "phdr"
+pub const FOURCC_PBAG: u32 = 0x7062_6167u32 // "pbag"
+pub const FOURCC_PMOD: u32 = 0x706D_6F64u32 // "pmod"
+pub const FOURCC_PGEN: u32 = 0x7067_656Eu32 // "pgen"
+pub const FOURCC_INST: u32 = 0x696E_7374u32 // "inst"
+pub const FOURCC_IBAG: u32 = 0x6962_6167u32 // "ibag"
+pub const FOURCC_IMOD: u32 = 0x696D_6F64u32 // "imod"
+pub const FOURCC_IGEN: u32 = 0x6967_656Eu32 // "igen"
+pub const FOURCC_SHDR: u32 = 0x7368_6472u32 // "shdr"
+
+// ---------------------------------------------------------------------------
+// SoundFont Hydra Record Sizes & Format Constants (SF2 §6-§7)
+// ---------------------------------------------------------------------------
+
+/// `phdr` preset header record byte size (SF2 §7.2).
+pub const PHDR_RECORD_SIZE: u32 = 38u32
+/// `pbag` / `ibag` zone bag record byte size (SF2 §7.3, §7.7).
+pub const BAG_RECORD_SIZE: u32 = 4u32
+/// `pmod` / `imod` modulator record byte size (SF2 §7.4, §7.8).
+pub const MOD_RECORD_SIZE: u32 = 10u32
+/// `pgen` / `igen` generator record byte size (SF2 §7.5, §7.9).
+pub const GEN_RECORD_SIZE: u32 = 4u32
+/// `inst` instrument header record byte size (SF2 §7.6).
+pub const INST_RECORD_SIZE: u32 = 22u32
+/// `shdr` sample header record byte size (SF2 §7.10).
+pub const SHDR_RECORD_SIZE: u32 = 46u32
+/// Fixed ASCII name field length in `phdr`, `inst`, and `shdr`.
+pub const SF2_NAME_LEN: u64 = 20u64
+/// Minimum trailing zero-valued sample points appended after each sample in `smpl` (SF2 §6.1).
+pub const SF2_SAMPLE_TERMINATOR_ZEROS: u64 = 46u64
+/// Maximum valid 32-bit RIFF container length.
+pub const RIFF_MAX_SIZE: u64 = 0xFFFF_FFFFu64
+
+// ---------------------------------------------------------------------------
+// Hydra Sub-Chunk Tag & Error Taxonomy
+// ---------------------------------------------------------------------------
+
+/// Identifies one of the 9 Hydra (`pdta`) sub-chunks in diagnostics.
+@derive(Copy, Eq, Show)
+pub enum HydraSubChunk {
+    Phdr
+    Pbag
+    Pmod
+    Pgen
+    Inst
+    Ibag
+    Imod
+    Igen
+    Shdr
+}
+
+/// Zero-allocation error taxonomy for SoundFont 2.01 / 2.04 parsing, zone resolution, and writing.
+@derive(Copy, Eq, Show)
+pub enum Sf2Error {
+    /// Input buffer ended before the required number of bytes could be read.
+    Truncated { needed: u64, available: u64 }
+    /// Checked arithmetic overflow while computing chunk offsets or sizes.
+    IntegerOverflow
+    /// Root chunk did not start with `"RIFF"`.
+    InvalidRiffMagic { found: u32 }
+    /// Root RIFF form type was not `"sfbk"`.
+    InvalidRiffForm { found: u32 }
+    /// A chunk declared a size that overflows or exceeds its parent container.
+    InvalidChunkSize { offset: u64, size: u32 }
+    /// An unexpected sub-chunk FourCC was encountered in strict mode.
+    UnexpectedChunk { offset: u64, fourcc: u32 }
+    /// Required `LIST(INFO)` chunk was missing.
+    MissingInfoChunk
+    /// Required `LIST(sdta)` chunk was missing.
+    MissingSampleDataChunk
+    /// Required `LIST(pdta)` chunk was missing.
+    MissingHydraChunk
+    /// Required `ifil` version sub-chunk in `INFO` was missing.
+    MissingVersionChunk
+    /// `ifil` or `iver` sub-chunk did not have size 4.
+    InvalidVersionChunkSize { size: u32 }
+    /// `smpl` sub-chunk byte length was odd (must be 16-bit sample pairs).
+    InvalidSmplChunkSize { size: u32 }
+    /// One of the 9 mandatory Hydra (`pdta`) sub-chunks was missing.
+    MissingHydraSubChunk { subchunk: HydraSubChunk }
+    /// A Hydra sub-chunk was empty or not a whole multiple of its fixed record size.
+    InvalidRecordChunkSize { subchunk: HydraSubChunk, size: u32 }
+    /// A Hydra sub-chunk was missing its mandatory terminal sentinel record.
+    MissingTerminalRecord { subchunk: HydraSubChunk }
+    /// Terminal record name did not match `"EOP"` / `"EOI"` / `"EOS"`.
+    InvalidTerminalName { subchunk: HydraSubChunk }
+    /// Monotonic index invariant violated (`bag_index`, `gen_index`, or `mod_index` decreased).
+    NonMonotonicIndex { subchunk: HydraSubChunk, record_index: u32 }
+    /// A `bag_index`, `gen_index`, `mod_index`, `instrument`, or `sampleID` exceeded bounds.
+    IndexOutOfBounds { subchunk: HydraSubChunk, index: u32, limit: u32 }
+    /// `shdr.sample_type` contained an unrecognized `SampleLink` value.
+    UnknownSampleType { raw: u16 }
+    /// `pmod`/`imod` transform enumerator was neither `0` (`Linear`) nor `2` (`Absolute`).
+    UnknownModulatorTransform { raw: u16 }
+    /// `pmod`/`imod` destination generator exceeded `EndOper` (`60`).
+    UnknownModulatorDest { raw: u16 }
+    /// `shdr` RAM sample bounds violated `start <= start_loop <= end_loop <= end <= num_samples`.
+    InvalidSampleBounds { sample_index: u32 }
+    /// Requested `(bank, preset)` was not found in the SoundFont bank.
+    PresetNotFound { bank: u16, preset: u16 }
+    /// MIDI key or velocity value exceeded `127`.
+    InvalidMidiValue { value: u8 }
+    /// Output slice passed to a zero-alloc resolver was too small.
+    BufferTooSmall { needed: u64, available: u64 }
+    /// Invalid configuration or out-of-range reference supplied to `Sf2Writer`.
+    InvalidWriterInput
+}
+
+// ---------------------------------------------------------------------------
+// Checked Arithmetic & Endian Loaders (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { Sf2Error } {
+    if a > std.u64.MAX - b {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+@inline(always)
+pub fn load_fourcc(buf: [u8], pos: u64) -> u32 {
+    (buf[pos].to_u32() << 24u32)
+        | (buf[pos + 1u64].to_u32() << 16u32)
+        | (buf[pos + 2u64].to_u32() << 8u32)
+        | buf[pos + 3u64].to_u32()
+}
+
+@inline(always)
+pub fn load_u16_le(buf: [u8], pos: u64) -> u16 {
+    buf[pos].to_u16() | (buf[pos + 1u64].to_u16() << 8u16)
+}
+
+@inline(always)
+pub fn load_i16_le(buf: [u8], pos: u64) -> i16 {
+    load_u16_le(buf, pos).to_i16()
+}
+
+@inline(always)
+pub fn load_u32_le(buf: [u8], pos: u64) -> u32 {
+    buf[pos].to_u32()
+        | (buf[pos + 1u64].to_u32() << 8u32)
+        | (buf[pos + 2u64].to_u32() << 16u32)
+        | (buf[pos + 3u64].to_u32() << 24u32)
+}
+
+@inline(always)
+pub fn load_i8(buf: [u8], pos: u64) -> i8 {
+    buf[pos].to_i8()
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Copy NUL-Terminated ASCII Slice Helpers
+// ---------------------------------------------------------------------------
+
+/// Return the subslice up to (not including) the first NUL byte (`0x00`).
+@inline(always)
+pub fn trim_nul(raw: [u8]) -> [u8] {
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        if raw[i] == 0u8 {
+            return raw[0u64..i]
+        }
+        i += 1u64
+    }
+    raw
+}
+
+/// Return the subslice up to the first NUL byte, with trailing ASCII spaces/tabs/CR/LF trimmed.
+@inline(always)
+pub fn trim_nul_end_ws(raw: [u8]) -> [u8] {
+    let s: [u8] = trim_nul(raw)
+    let end: u64 = s.len()
+    while end > 0u64 {
+        let b: u8 = s[end - 1u64]
+        if b == 0x20u8 || b == 0x09u8 || b == 0x0Du8 || b == 0x0Au8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end]
+}
+
+/// Constant-allocation byte slice equality.
+@inline(always)
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = a.len()
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Lossy UTF-8 decoding of an SF2 ASCII/Latin-1 byte slice into an owned `str`.
+/// Valid UTF-8 is preserved verbatim; invalid byte sequences are replaced with `?`.
+pub fn decode_sf2_str(raw: [u8]) -> str {
+    let trimmed: [u8] = trim_nul(raw)
+    let r: Result<str, std.Malformed> = try { std.text.from_utf8_slice(trimmed)? }
+    match r {
+        .Ok(s) => s,
+        .Err(_) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(trimmed.len())
+            let i: u64 = 0u64
+            let n: u64 = trimmed.len()
+            while i < n {
+                let b: u8 = trimmed[i]
+                if b < 0x80u8 {
+                    out.push_byte(b)
+                } else {
+                    out.push_byte(0x3Fu8) // '?'
+                }
+                i += 1u64
+            }
+            out.to_str() ?? ""
+        }
+    }
+}

@@ -1,0 +1,532 @@
+/// Zero-allocation RIFF `sfbk` container parser and `@derive(Copy)` `Sf2View`.
+///
+/// Validates `"RIFF"`, declared RIFF size, `"sfbk"` form tag, `LIST` sub-chunks
+/// (`INFO`, `sdta`, `pdta`) with even-byte alignment (`size + (size & 1)`), and exposes
+/// direct zero-copy slices to `INFO`, `sdta` (`smpl` 16-bit LE + optional `sm24` 8-bit
+/// LSB for 24-bit SF2.04 audio), and all 9 `pdta` Hydra sub-chunks (`phdr`, `pbag`,
+/// `pmod`, `pgen`, `inst`, `ibag`, `imod`, `igen`, `shdr`) with 0 heap allocations.
+namespace soundfont_sf2
+
+/// Zero-copy view of a single RIFF chunk header and its payload slice.
+@derive(Copy)
+pub struct RiffChunkView {
+    /// FourCC identifier packed big-endian (`FOURCC_*`).
+    pub fourcc: u32
+    /// Byte offset of this chunk header within the parent slice.
+    pub offset: u64
+    /// Byte offset of the chunk payload (`offset + 8`).
+    pub payload_offset: u64
+    /// Declared payload size in bytes (excluding any RIFF alignment pad byte).
+    pub size: u32
+    /// Direct zero-copy slice of the chunk payload.
+    pub payload: [u8]
+}
+
+/// Zero-allocation streaming iterator over child chunks inside a RIFF or LIST body.
+@derive(Copy)
+pub struct RiffChunkIter {
+    priv buf: [u8]
+    priv pos: u64
+    priv end: u64
+}
+
+/// Create an iterator over child chunks spanning `buf[start..end]`.
+@inline(always)
+pub fn RiffChunkIter.new(buf: [u8], start: u64, end: u64) -> RiffChunkIter {
+    let clamped_end: u64 = if end <= buf.len() { end } else { buf.len() }
+    let clamped_start: u64 = if start <= clamped_end { start } else { clamped_end }
+    RiffChunkIter { buf, pos: clamped_start, end: clamped_end }
+}
+
+/// Advance to the next RIFF child chunk with strict even-byte alignment and bounds checks.
+pub fn RiffChunkIter.next(mut it: RiffChunkIter) -> Option<RiffChunkView> fails { Sf2Error } {
+    if it.pos >= it.end {
+        return .None
+    }
+    let avail: u64 = it.end - it.pos
+    if avail < 8u64 {
+        fail .Truncated { needed: 8u64, available: avail }
+    }
+    let off: u64 = it.pos
+    let fourcc: u32 = load_fourcc(it.buf, off)
+    let sz: u32 = load_u32_le(it.buf, off + 4u64)
+    let sz64: u64 = sz.to_u64()
+    let payload_off: u64 = off + 8u64
+    if sz64 > it.end - payload_off {
+        fail .InvalidChunkSize { offset: off, size: sz }
+    }
+    let padded: u64 = sz64 + (sz64 & 1u64)
+    let next_pos: u64 = payload_off + padded
+    if next_pos > it.end {
+        // Tolerate omitted pad byte only when the odd chunk ends exactly at container EOF.
+        if payload_off + sz64 == it.end {
+            it.pos = it.end
+        } else {
+            fail .InvalidChunkSize { offset: off, size: sz }
+        }
+    } else {
+        it.pos = next_pos
+    }
+    .Some(RiffChunkView {
+        fourcc,
+        offset: off,
+        payload_offset: payload_off,
+        size: sz,
+        payload: it.buf[payload_off..payload_off + sz64],
+    })
+}
+
+/// Validation policy options for `Sf2View.parse_with`.
+@derive(Copy, Eq, Show)
+pub struct Sf2ParseOptions {
+    /// Enforce terminal record names (`"EOP"`, `"EOI"`, `"EOS"`) per SF2 §7.
+    pub strict_terminals: bool
+    /// Reject unrecognized sub-chunks inside `sfbk`, `INFO`, `sdta`, and `pdta`.
+    pub strict_unknown_chunks: bool
+    /// Validate RAM sample header bounds (`start <= start_loop <= end_loop <= end <= num_samples`).
+    pub validate_sample_bounds: bool
+}
+
+/// Default strict SoundFont 2.01 / 2.04 parser options.
+@inline(always)
+pub fn Sf2ParseOptions.strict() -> Sf2ParseOptions {
+    Sf2ParseOptions {
+        strict_terminals: true,
+        strict_unknown_chunks: true,
+        validate_sample_bounds: true,
+    }
+}
+
+/// Lenient parser options (permits non-standard terminal names and unknown extra chunks while
+/// preserving full framing, record-size, and index bounds safety).
+@inline(always)
+pub fn Sf2ParseOptions.lenient() -> Sf2ParseOptions {
+    Sf2ParseOptions {
+        strict_terminals: false,
+        strict_unknown_chunks: false,
+        validate_sample_bounds: false,
+    }
+}
+
+/// Zero-allocation `@derive(Copy)` view over a complete SoundFont 2.01 / 2.04 (`.sf2`) buffer.
+///
+/// Created by `Sf2View.parse` / `Sf2View.parse_with` with **0 heap allocations**
+/// (proven by `@budget(max_heap_allocs: 0)`). All sub-chunks, metadata, Hydra records,
+/// and 16-bit / 24-bit PCM samples are read directly from the borrowed `[u8]` slice.
+@derive(Copy)
+pub struct Sf2View {
+    priv data: [u8]
+    /// Declared RIFF payload size (total valid bytes = `8 + riff_size`).
+    pub riff_size: u32
+    /// Validated SoundFont format version from `INFO/ifil`.
+    pub version: SoundFontVersion
+    priv info_span: ByteSpan
+    priv smpl_span: ByteSpan
+    priv has_smpl_chunk: bool
+    priv sm24_span: ByteSpan
+    priv has_sm24_chunk: bool
+    priv sm24_valid: bool
+    priv phdr_span: ByteSpan
+    priv pbag_span: ByteSpan
+    priv pmod_span: ByteSpan
+    priv pgen_span: ByteSpan
+    priv inst_span: ByteSpan
+    priv ibag_span: ByteSpan
+    priv imod_span: ByteSpan
+    priv igen_span: ByteSpan
+    priv shdr_span: ByteSpan
+}
+
+/// Parse and strictly validate a SoundFont 2.01 / 2.04 `.sf2` buffer with 0 heap allocations.
+pub fn Sf2View.parse(data: [u8]) -> Sf2View fails { Sf2Error } {
+    Sf2View.parse_with(data, Sf2ParseOptions.strict())?
+}
+
+/// Parse a SoundFont 2.01 / 2.04 `.sf2` buffer in lenient mode with 0 heap allocations.
+pub fn Sf2View.parse_lenient(data: [u8]) -> Sf2View fails { Sf2Error } {
+    Sf2View.parse_with(data, Sf2ParseOptions.lenient())?
+}
+
+/// Parse and validate a SoundFont 2.01 / 2.04 `.sf2` buffer with explicit `Sf2ParseOptions`
+/// and 0 heap allocations.
+pub fn Sf2View.parse_with(data: [u8], opts: Sf2ParseOptions) -> Sf2View fails { Sf2Error } {
+    let n: u64 = data.len()
+    if n < 12u64 {
+        fail .Truncated { needed: 12u64, available: n }
+    }
+    if n > RIFF_MAX_SIZE {
+        fail .IntegerOverflow
+    }
+
+    let riff_id: u32 = load_fourcc(data, 0u64)
+    if riff_id != FOURCC_RIFF {
+        fail .InvalidRiffMagic { found: riff_id }
+    }
+    let riff_size: u32 = load_u32_le(data, 4u64)
+    if riff_size < 4u32 {
+        fail .InvalidChunkSize { offset: 0u64, size: riff_size }
+    }
+    let riff_end: u64 = checked_add_u64(8u64, riff_size.to_u64())?
+    if riff_end > n {
+        fail .Truncated { needed: riff_end, available: n }
+    }
+    let form_id: u32 = load_fourcc(data, 8u64)
+    if form_id != FOURCC_SFBK {
+        fail .InvalidRiffForm { found: form_id }
+    }
+
+    let has_info: bool = false
+    let info_span: ByteSpan = ByteSpan.empty()
+    let has_sdta: bool = false
+    let sdta_span: ByteSpan = ByteSpan.empty()
+    let has_pdta: bool = false
+    let pdta_span: ByteSpan = ByteSpan.empty()
+
+    let root_it: RiffChunkIter = RiffChunkIter.new(data, 12u64, riff_end)
+    loop {
+        let .Some(ch) = root_it.next()? else { break }
+        if ch.fourcc != FOURCC_LIST {
+            if opts.strict_unknown_chunks {
+                fail .UnexpectedChunk { offset: ch.offset, fourcc: ch.fourcc }
+            }
+            continue
+        }
+        if ch.size < 4u32 {
+            fail .InvalidChunkSize { offset: ch.offset, size: ch.size }
+        }
+        let list_type: u32 = load_fourcc(data, ch.payload_offset)
+        let body_off: u32 = (ch.payload_offset + 4u64).to_u32()
+        let body_len: u32 = ch.size - 4u32
+        let body_span: ByteSpan = ByteSpan { offset: body_off, len: body_len }
+
+        if list_type == FOURCC_INFO {
+            info_span = body_span
+            has_info = true
+        } else if list_type == FOURCC_SDTA {
+            sdta_span = body_span
+            has_sdta = true
+        } else if list_type == FOURCC_PDTA {
+            pdta_span = body_span
+            has_pdta = true
+        } else if opts.strict_unknown_chunks {
+            fail .UnexpectedChunk { offset: ch.offset, fourcc: list_type }
+        }
+    }
+
+    if !has_info {
+        fail .MissingInfoChunk
+    }
+    if !has_sdta {
+        fail .MissingSampleDataChunk
+    }
+    if !has_pdta {
+        fail .MissingHydraChunk
+    }
+
+    // Validate INFO block and extract ifil version
+    let info_view: InfoView = InfoView.parse(
+        info_span.slice(data),
+        info_span.offset.to_u64(),
+        opts.strict_unknown_chunks,
+    )?
+    let version: SoundFontVersion = info_view.version
+
+    // Parse LIST(sdta): smpl + optional sm24
+    let smpl_span: ByteSpan = ByteSpan.empty()
+    let has_smpl_chunk: bool = false
+    let sm24_span: ByteSpan = ByteSpan.empty()
+    let has_sm24_chunk: bool = false
+
+    let sdta_start: u64 = sdta_span.offset.to_u64()
+    let sdta_end: u64 = sdta_start + sdta_span.len.to_u64()
+    let sdta_it: RiffChunkIter = RiffChunkIter.new(data, sdta_start, sdta_end)
+    loop {
+        let .Some(ch) = sdta_it.next()? else { break }
+        if ch.fourcc == FOURCC_SMPL {
+            if (ch.size & 1u32) != 0u32 {
+                fail .InvalidSmplChunkSize { size: ch.size }
+            }
+            smpl_span = ByteSpan { offset: ch.payload_offset.to_u32(), len: ch.size }
+            has_smpl_chunk = true
+        } else if ch.fourcc == FOURCC_SM24 {
+            sm24_span = ByteSpan { offset: ch.payload_offset.to_u32(), len: ch.size }
+            has_sm24_chunk = true
+        } else if opts.strict_unknown_chunks {
+            fail .UnexpectedChunk { offset: ch.offset, fourcc: ch.fourcc }
+        }
+    }
+
+    // SF2.04 §6.2 validity rules for sm24:
+    // - smpl must be present
+    // - ifil version must be >= 2.04
+    // - sm24 size must equal num_samples (or num_samples + 1 when num_samples is odd)
+    let smpl_samples: u32 = if has_smpl_chunk { smpl_span.len / 2u32 } else { 0u32 }
+    let sm24_expected_padded: u32 = smpl_samples + (smpl_samples & 1u32)
+    let sm24_valid: bool = has_smpl_chunk
+        && has_sm24_chunk
+        && version.supports_24bit()
+        && (sm24_span.len == smpl_samples || sm24_span.len == sm24_expected_padded)
+
+    // Parse LIST(pdta): all 9 mandatory Hydra sub-chunks
+    let phdr_span: ByteSpan = ByteSpan.empty()
+    let has_phdr: bool = false
+    let pbag_span: ByteSpan = ByteSpan.empty()
+    let has_pbag: bool = false
+    let pmod_span: ByteSpan = ByteSpan.empty()
+    let has_pmod: bool = false
+    let pgen_span: ByteSpan = ByteSpan.empty()
+    let has_pgen: bool = false
+    let inst_span: ByteSpan = ByteSpan.empty()
+    let has_inst: bool = false
+    let ibag_span: ByteSpan = ByteSpan.empty()
+    let has_ibag: bool = false
+    let imod_span: ByteSpan = ByteSpan.empty()
+    let has_imod: bool = false
+    let igen_span: ByteSpan = ByteSpan.empty()
+    let has_igen: bool = false
+    let shdr_span: ByteSpan = ByteSpan.empty()
+    let has_shdr: bool = false
+
+    let pdta_start: u64 = pdta_span.offset.to_u64()
+    let pdta_end: u64 = pdta_start + pdta_span.len.to_u64()
+    let pdta_it: RiffChunkIter = RiffChunkIter.new(data, pdta_start, pdta_end)
+    loop {
+        let .Some(ch) = pdta_it.next()? else { break }
+        let span: ByteSpan = ByteSpan { offset: ch.payload_offset.to_u32(), len: ch.size }
+        if ch.fourcc == FOURCC_PHDR {
+            phdr_span = span
+            has_phdr = true
+        } else if ch.fourcc == FOURCC_PBAG {
+            pbag_span = span
+            has_pbag = true
+        } else if ch.fourcc == FOURCC_PMOD {
+            pmod_span = span
+            has_pmod = true
+        } else if ch.fourcc == FOURCC_PGEN {
+            pgen_span = span
+            has_pgen = true
+        } else if ch.fourcc == FOURCC_INST {
+            inst_span = span
+            has_inst = true
+        } else if ch.fourcc == FOURCC_IBAG {
+            ibag_span = span
+            has_ibag = true
+        } else if ch.fourcc == FOURCC_IMOD {
+            imod_span = span
+            has_imod = true
+        } else if ch.fourcc == FOURCC_IGEN {
+            igen_span = span
+            has_igen = true
+        } else if ch.fourcc == FOURCC_SHDR {
+            shdr_span = span
+            has_shdr = true
+        } else if opts.strict_unknown_chunks {
+            fail .UnexpectedChunk { offset: ch.offset, fourcc: ch.fourcc }
+        }
+    }
+
+    if !has_phdr { fail .MissingHydraSubChunk { subchunk: .Phdr } }
+    if !has_pbag { fail .MissingHydraSubChunk { subchunk: .Pbag } }
+    if !has_pmod { fail .MissingHydraSubChunk { subchunk: .Pmod } }
+    if !has_pgen { fail .MissingHydraSubChunk { subchunk: .Pgen } }
+    if !has_inst { fail .MissingHydraSubChunk { subchunk: .Inst } }
+    if !has_ibag { fail .MissingHydraSubChunk { subchunk: .Ibag } }
+    if !has_imod { fail .MissingHydraSubChunk { subchunk: .Imod } }
+    if !has_igen { fail .MissingHydraSubChunk { subchunk: .Igen } }
+    if !has_shdr { fail .MissingHydraSubChunk { subchunk: .Shdr } }
+
+    let view: Sf2View = Sf2View {
+        data,
+        riff_size,
+        version,
+        info_span,
+        smpl_span,
+        has_smpl_chunk,
+        sm24_span,
+        has_sm24_chunk,
+        sm24_valid,
+        phdr_span,
+        pbag_span,
+        pmod_span,
+        pgen_span,
+        inst_span,
+        ibag_span,
+        imod_span,
+        igen_span,
+        shdr_span,
+    }
+
+    validate_hydra(view, opts)?
+    view
+}
+
+// ---------------------------------------------------------------------------
+// Direct Zero-Copy Slice & Metadata Accessors on Sf2View
+// ---------------------------------------------------------------------------
+
+/// Underlying raw SoundFont bytes.
+@inline(always)
+pub fn Sf2View.raw_data(v: Sf2View) -> [u8] {
+    v.data
+}
+
+/// Zero-copy slice of the `LIST(INFO)` body (after `"INFO"`).
+@inline(always)
+pub fn Sf2View.info_bytes(v: Sf2View) -> [u8] {
+    v.info_span.slice(v.data)
+}
+
+/// Parse and return the zero-alloc `InfoView` over `LIST(INFO)`.
+pub fn Sf2View.info(v: Sf2View) -> InfoView fails { Sf2Error } {
+    InfoView.parse(v.info_span.slice(v.data), v.info_span.offset.to_u64(), false)?
+}
+
+/// Returns `true` if `sdta/smpl` chunk is present.
+@inline(always)
+pub fn Sf2View.has_smpl(v: Sf2View) -> bool {
+    v.has_smpl_chunk
+}
+
+/// Returns `true` if `sdta/sm24` chunk is physically present in the file.
+@inline(always)
+pub fn Sf2View.has_sm24(v: Sf2View) -> bool {
+    v.has_sm24_chunk
+}
+
+/// Returns `true` if `sdta/sm24` is valid per SF2.04 §6.2 (`version >= 2.04`, `smpl` present,
+/// and exact matching half-size length).
+@inline(always)
+pub fn Sf2View.has_valid_sm24(v: Sf2View) -> bool {
+    v.sm24_valid
+}
+
+/// File byte offset of `sdta/smpl` payload (0 if absent).
+@inline(always)
+pub fn Sf2View.smpl_offset(v: Sf2View) -> u64 {
+    if v.has_smpl_chunk { v.smpl_span.offset.to_u64() } else { 0u64 }
+}
+
+/// Byte length of `sdta/smpl` payload (0 if absent).
+@inline(always)
+pub fn Sf2View.smpl_len(v: Sf2View) -> u32 {
+    if v.has_smpl_chunk { v.smpl_span.len } else { 0u32 }
+}
+
+/// File byte offset of `sdta/sm24` payload (0 if absent).
+@inline(always)
+pub fn Sf2View.sm24_offset(v: Sf2View) -> u64 {
+    if v.has_sm24_chunk { v.sm24_span.offset.to_u64() } else { 0u64 }
+}
+
+/// Byte length of `sdta/sm24` payload (0 if absent).
+@inline(always)
+pub fn Sf2View.sm24_len(v: Sf2View) -> u32 {
+    if v.has_sm24_chunk { v.sm24_span.len } else { 0u32 }
+}
+
+/// Zero-copy slice of `sdta/smpl` (16-bit signed LE PCM bytes; empty if absent).
+@inline(always)
+pub fn Sf2View.smpl_bytes(v: Sf2View) -> [u8] {
+    if v.has_smpl_chunk { v.smpl_span.slice(v.data) } else { [] }
+}
+
+/// Zero-copy slice of `sdta/sm24` (8-bit LSB bytes if valid per SF2.04 §6.2, else empty).
+@inline(always)
+pub fn Sf2View.sm24_bytes(v: Sf2View) -> [u8] {
+    if v.sm24_valid { v.sm24_span.slice(v.data) } else { [] }
+}
+
+/// Raw `sdta/sm24` payload bytes regardless of SF2.04 §6.2 validity check.
+@inline(always)
+pub fn Sf2View.raw_sm24_bytes(v: Sf2View) -> [u8] {
+    if v.has_sm24_chunk { v.sm24_span.slice(v.data) } else { [] }
+}
+
+/// Total number of 16-bit sample points in `sdta/smpl`.
+@inline(always)
+pub fn Sf2View.sample_point_count(v: Sf2View) -> u32 {
+    if v.has_smpl_chunk { v.smpl_span.len / 2u32 } else { 0u32 }
+}
+
+/// Direct zero-copy slices for all 9 Hydra (`pdta`) sub-chunks.
+@inline(always)
+pub fn Sf2View.phdr_bytes(v: Sf2View) -> [u8] { v.phdr_span.slice(v.data) }
+@inline(always)
+pub fn Sf2View.pbag_bytes(v: Sf2View) -> [u8] { v.pbag_span.slice(v.data) }
+@inline(always)
+pub fn Sf2View.pmod_bytes(v: Sf2View) -> [u8] { v.pmod_span.slice(v.data) }
+@inline(always)
+pub fn Sf2View.pgen_bytes(v: Sf2View) -> [u8] { v.pgen_span.slice(v.data) }
+@inline(always)
+pub fn Sf2View.inst_bytes(v: Sf2View) -> [u8] { v.inst_span.slice(v.data) }
+@inline(always)
+pub fn Sf2View.ibag_bytes(v: Sf2View) -> [u8] { v.ibag_span.slice(v.data) }
+@inline(always)
+pub fn Sf2View.imod_bytes(v: Sf2View) -> [u8] { v.imod_span.slice(v.data) }
+@inline(always)
+pub fn Sf2View.igen_bytes(v: Sf2View) -> [u8] { v.igen_span.slice(v.data) }
+@inline(always)
+pub fn Sf2View.shdr_bytes(v: Sf2View) -> [u8] { v.shdr_span.slice(v.data) }
+
+/// Number of real presets (excluding the mandatory `"EOP"` terminal record).
+@inline(always)
+pub fn Sf2View.preset_count(v: Sf2View) -> u32 {
+    let raw: u32 = v.phdr_span.len / PHDR_RECORD_SIZE
+    if raw > 0u32 { raw - 1u32 } else { 0u32 }
+}
+
+/// Number of real instruments (excluding the mandatory `"EOI"` terminal record).
+@inline(always)
+pub fn Sf2View.instrument_count(v: Sf2View) -> u32 {
+    let raw: u32 = v.inst_span.len / INST_RECORD_SIZE
+    if raw > 0u32 { raw - 1u32 } else { 0u32 }
+}
+
+/// Number of real sample headers (excluding the mandatory `"EOS"` terminal record).
+@inline(always)
+pub fn Sf2View.sample_count(v: Sf2View) -> u32 {
+    let raw: u32 = v.shdr_span.len / SHDR_RECORD_SIZE
+    if raw > 0u32 { raw - 1u32 } else { 0u32 }
+}
+
+/// Number of real preset bags (excluding the terminal `pbag` record).
+@inline(always)
+pub fn Sf2View.preset_bag_count(v: Sf2View) -> u32 {
+    let raw: u32 = v.pbag_span.len / BAG_RECORD_SIZE
+    if raw > 0u32 { raw - 1u32 } else { 0u32 }
+}
+
+/// Number of real preset modulators (excluding the terminal `pmod` record).
+@inline(always)
+pub fn Sf2View.preset_mod_count(v: Sf2View) -> u32 {
+    let raw: u32 = v.pmod_span.len / MOD_RECORD_SIZE
+    if raw > 0u32 { raw - 1u32 } else { 0u32 }
+}
+
+/// Number of real preset generators (excluding the terminal `pgen` record).
+@inline(always)
+pub fn Sf2View.preset_gen_count(v: Sf2View) -> u32 {
+    let raw: u32 = v.pgen_span.len / GEN_RECORD_SIZE
+    if raw > 0u32 { raw - 1u32 } else { 0u32 }
+}
+
+/// Number of real instrument bags (excluding the terminal `ibag` record).
+@inline(always)
+pub fn Sf2View.instrument_bag_count(v: Sf2View) -> u32 {
+    let raw: u32 = v.ibag_span.len / BAG_RECORD_SIZE
+    if raw > 0u32 { raw - 1u32 } else { 0u32 }
+}
+
+/// Number of real instrument modulators (excluding the terminal `imod` record).
+@inline(always)
+pub fn Sf2View.instrument_mod_count(v: Sf2View) -> u32 {
+    let raw: u32 = v.imod_span.len / MOD_RECORD_SIZE
+    if raw > 0u32 { raw - 1u32 } else { 0u32 }
+}
+
+/// Number of real instrument generators (excluding the terminal `igen` record).
+@inline(always)
+pub fn Sf2View.instrument_gen_count(v: Sf2View) -> u32 {
+    let raw: u32 = v.igen_span.len / GEN_RECORD_SIZE
+    if raw > 0u32 { raw - 1u32 } else { 0u32 }
+}

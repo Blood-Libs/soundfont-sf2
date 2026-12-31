@@ -1,0 +1,1737 @@
+/// All 9 SoundFont 2.01 / 2.04 Hydra (`pdta`) record codecs, full 60+1 generator
+/// enumerator table (SF2 §8.1.2 & §8.1.3 defaults), modulator source bitfields (SF2 §8.2),
+/// default modulators (SF2 §8.4), strict structural validation (terminals `EOP`/`EOI`/`EOS`,
+/// monotonic indices, sample bounds), and zero-allocation `@derive(Copy)` streaming iterators
+/// (`PresetIter`, `ZoneIter`, `GeneratorIter`, `ModulatorIter`, `InstrumentIter`,
+/// `SampleHeaderIter`, `SamplePcmIter` 16-bit & 24-bit).
+namespace soundfont_sf2
+
+// ---------------------------------------------------------------------------
+// 1. Generator Enumerator (All 60+1 SF2 §8.1.2 Operators: 0..=60 + Unknown)
+// ---------------------------------------------------------------------------
+
+/// SoundFont 2.01 / 2.04 generator operator enumerator (SF2 §8.1.2).
+@derive(Copy, Eq, Show)
+pub enum GeneratorType {
+    /// 0: Sample start address fine offset (0..=32767)
+    StartAddrsOffset
+    /// 1: Sample end address fine offset (-32767..=0)
+    EndAddrsOffset
+    /// 2: Sample loop start address fine offset (-32767..=32767)
+    StartloopAddrsOffset
+    /// 3: Sample loop end address fine offset (-32767..=32767)
+    EndloopAddrsOffset
+    /// 4: Sample start address coarse offset (x 32768)
+    StartAddrsCoarseOffset
+    /// 5: Modulation LFO to pitch (cents)
+    ModLfoToPitch
+    /// 6: Vibrato LFO to pitch (cents)
+    VibLfoToPitch
+    /// 7: Modulation envelope to pitch (cents)
+    ModEnvToPitch
+    /// 8: Low-pass filter cutoff frequency (absolute cents, default 13500)
+    InitialFilterFc
+    /// 9: Low-pass filter resonance / Q (centibels)
+    InitialFilterQ
+    /// 10: Modulation LFO to filter cutoff (cents)
+    ModLfoToFilterFc
+    /// 11: Modulation envelope to filter cutoff (cents)
+    ModEnvToFilterFc
+    /// 12: Sample end address coarse offset (x 32768)
+    EndAddrsCoarseOffset
+    /// 13: Modulation LFO to volume (centibels)
+    ModLfoToVolume
+    /// 14: Unused1
+    Unused1
+    /// 15: Chorus effects send (0.1%)
+    ChorusEffectsSend
+    /// 16: Reverb effects send (0.1%)
+    ReverbEffectsSend
+    /// 17: Stereo pan (-500..=500, 0.1%)
+    Pan
+    /// 18: Unused2
+    Unused2
+    /// 19: Unused3
+    Unused3
+    /// 20: Unused4
+    Unused4
+    /// 21: Modulation LFO delay (timecents, default -12000)
+    DelayModLfo
+    /// 22: Modulation LFO frequency (absolute cents)
+    FreqModLfo
+    /// 23: Vibrato LFO delay (timecents, default -12000)
+    DelayVibLfo
+    /// 24: Vibrato LFO frequency (absolute cents)
+    FreqVibLfo
+    /// 25: Modulation envelope delay (timecents, default -12000)
+    DelayModEnv
+    /// 26: Modulation envelope attack (timecents, default -12000)
+    AttackModEnv
+    /// 27: Modulation envelope hold (timecents, default -12000)
+    HoldModEnv
+    /// 28: Modulation envelope decay (timecents, default -12000)
+    DecayModEnv
+    /// 29: Modulation envelope sustain (0.1% decrease)
+    SustainModEnv
+    /// 30: Modulation envelope release (timecents, default -12000)
+    ReleaseModEnv
+    /// 31: MIDI key number to modulation envelope hold (timecents/key)
+    KeynumToModEnvHold
+    /// 32: MIDI key number to modulation envelope decay (timecents/key)
+    KeynumToModEnvDecay
+    /// 33: Volume envelope delay (timecents, default -12000)
+    DelayVolEnv
+    /// 34: Volume envelope attack (timecents, default -12000)
+    AttackVolEnv
+    /// 35: Volume envelope hold (timecents, default -12000)
+    HoldVolEnv
+    /// 36: Volume envelope decay (timecents, default -12000)
+    DecayVolEnv
+    /// 37: Volume envelope sustain (centibels attenuation)
+    SustainVolEnv
+    /// 38: Volume envelope release (timecents, default -12000)
+    ReleaseVolEnv
+    /// 39: MIDI key number to volume envelope hold (timecents/key)
+    KeynumToVolEnvHold
+    /// 40: MIDI key number to volume envelope decay (timecents/key)
+    KeynumToVolEnvDecay
+    /// 41: Instrument index (preset zone terminal generator)
+    Instrument
+    /// 42: Reserved1
+    Reserved1
+    /// 43: MIDI note key range (`lo..=hi`)
+    KeyRange
+    /// 44: MIDI note velocity range (`lo..=hi`)
+    VelRange
+    /// 45: Sample loop start address coarse offset (x 32768)
+    StartloopAddrsCoarseOffset
+    /// 46: Fixed MIDI note number override (0..=127, default -1)
+    Keynum
+    /// 47: Fixed MIDI velocity override (0..=127, default -1)
+    Velocity
+    /// 48: Initial volume attenuation (centibels)
+    InitialAttenuation
+    /// 49: Reserved2
+    Reserved2
+    /// 50: Sample loop end address coarse offset (x 32768)
+    EndloopAddrsCoarseOffset
+    /// 51: Coarse tuning (semitones)
+    CoarseTune
+    /// 52: Fine tuning (cents)
+    FineTune
+    /// 53: Sample header index (instrument zone terminal generator)
+    SampleId
+    /// 54: Sample playback loop mode (0 = no loop, 1 = loop continuously, 3 = loop until release)
+    SampleModes
+    /// 55: Reserved3
+    Reserved3
+    /// 56: Scale tuning (cents per MIDI key, default 100)
+    ScaleTuning
+    /// 57: Exclusive percussion class (0 = none, 1..=127)
+    ExclusiveClass
+    /// 58: Sample root key override (0..=127, default -1)
+    OverridingRootKey
+    /// 59: Unused5
+    Unused5
+    /// 60: EndOper sentinel
+    EndOper
+    /// Non-standard generator operator (`raw > 60`).
+    Unknown { raw: u16 }
+}
+
+/// Decode a raw 16-bit SoundFont generator operator code into `GeneratorType`.
+pub fn GeneratorType.from_raw(raw: u16) -> GeneratorType {
+    match raw {
+        0u16 => .StartAddrsOffset,
+        1u16 => .EndAddrsOffset,
+        2u16 => .StartloopAddrsOffset,
+        3u16 => .EndloopAddrsOffset,
+        4u16 => .StartAddrsCoarseOffset,
+        5u16 => .ModLfoToPitch,
+        6u16 => .VibLfoToPitch,
+        7u16 => .ModEnvToPitch,
+        8u16 => .InitialFilterFc,
+        9u16 => .InitialFilterQ,
+        10u16 => .ModLfoToFilterFc,
+        11u16 => .ModEnvToFilterFc,
+        12u16 => .EndAddrsCoarseOffset,
+        13u16 => .ModLfoToVolume,
+        14u16 => .Unused1,
+        15u16 => .ChorusEffectsSend,
+        16u16 => .ReverbEffectsSend,
+        17u16 => .Pan,
+        18u16 => .Unused2,
+        19u16 => .Unused3,
+        20u16 => .Unused4,
+        21u16 => .DelayModLfo,
+        22u16 => .FreqModLfo,
+        23u16 => .DelayVibLfo,
+        24u16 => .FreqVibLfo,
+        25u16 => .DelayModEnv,
+        26u16 => .AttackModEnv,
+        27u16 => .HoldModEnv,
+        28u16 => .DecayModEnv,
+        29u16 => .SustainModEnv,
+        30u16 => .ReleaseModEnv,
+        31u16 => .KeynumToModEnvHold,
+        32u16 => .KeynumToModEnvDecay,
+        33u16 => .DelayVolEnv,
+        34u16 => .AttackVolEnv,
+        35u16 => .HoldVolEnv,
+        36u16 => .DecayVolEnv,
+        37u16 => .SustainVolEnv,
+        38u16 => .ReleaseVolEnv,
+        39u16 => .KeynumToVolEnvHold,
+        40u16 => .KeynumToVolEnvDecay,
+        41u16 => .Instrument,
+        42u16 => .Reserved1,
+        43u16 => .KeyRange,
+        44u16 => .VelRange,
+        45u16 => .StartloopAddrsCoarseOffset,
+        46u16 => .Keynum,
+        47u16 => .Velocity,
+        48u16 => .InitialAttenuation,
+        49u16 => .Reserved2,
+        50u16 => .EndloopAddrsCoarseOffset,
+        51u16 => .CoarseTune,
+        52u16 => .FineTune,
+        53u16 => .SampleId,
+        54u16 => .SampleModes,
+        55u16 => .Reserved3,
+        56u16 => .ScaleTuning,
+        57u16 => .ExclusiveClass,
+        58u16 => .OverridingRootKey,
+        59u16 => .Unused5,
+        60u16 => .EndOper,
+        _ => .Unknown { raw },
+    }
+}
+
+/// Encode `GeneratorType` back to its 16-bit SF2 wire code.
+pub fn GeneratorType.to_raw(g: GeneratorType) -> u16 {
+    match g {
+        .StartAddrsOffset => 0u16,
+        .EndAddrsOffset => 1u16,
+        .StartloopAddrsOffset => 2u16,
+        .EndloopAddrsOffset => 3u16,
+        .StartAddrsCoarseOffset => 4u16,
+        .ModLfoToPitch => 5u16,
+        .VibLfoToPitch => 6u16,
+        .ModEnvToPitch => 7u16,
+        .InitialFilterFc => 8u16,
+        .InitialFilterQ => 9u16,
+        .ModLfoToFilterFc => 10u16,
+        .ModEnvToFilterFc => 11u16,
+        .EndAddrsCoarseOffset => 12u16,
+        .ModLfoToVolume => 13u16,
+        .Unused1 => 14u16,
+        .ChorusEffectsSend => 15u16,
+        .ReverbEffectsSend => 16u16,
+        .Pan => 17u16,
+        .Unused2 => 18u16,
+        .Unused3 => 19u16,
+        .Unused4 => 20u16,
+        .DelayModLfo => 21u16,
+        .FreqModLfo => 22u16,
+        .DelayVibLfo => 23u16,
+        .FreqVibLfo => 24u16,
+        .DelayModEnv => 25u16,
+        .AttackModEnv => 26u16,
+        .HoldModEnv => 27u16,
+        .DecayModEnv => 28u16,
+        .SustainModEnv => 29u16,
+        .ReleaseModEnv => 30u16,
+        .KeynumToModEnvHold => 31u16,
+        .KeynumToModEnvDecay => 32u16,
+        .DelayVolEnv => 33u16,
+        .AttackVolEnv => 34u16,
+        .HoldVolEnv => 35u16,
+        .DecayVolEnv => 36u16,
+        .SustainVolEnv => 37u16,
+        .ReleaseVolEnv => 38u16,
+        .KeynumToVolEnvHold => 39u16,
+        .KeynumToVolEnvDecay => 40u16,
+        .Instrument => 41u16,
+        .Reserved1 => 42u16,
+        .KeyRange => 43u16,
+        .VelRange => 44u16,
+        .StartloopAddrsCoarseOffset => 45u16,
+        .Keynum => 46u16,
+        .Velocity => 47u16,
+        .InitialAttenuation => 48u16,
+        .Reserved2 => 49u16,
+        .EndloopAddrsCoarseOffset => 50u16,
+        .CoarseTune => 51u16,
+        .FineTune => 52u16,
+        .SampleId => 53u16,
+        .SampleModes => 54u16,
+        .Reserved3 => 55u16,
+        .ScaleTuning => 56u16,
+        .ExclusiveClass => 57u16,
+        .OverridingRootKey => 58u16,
+        .Unused5 => 59u16,
+        .EndOper => 60u16,
+        .Unknown { raw } => raw,
+    }
+}
+
+/// Returns `true` if the operator is a known SoundFont 2.01/2.04 enumerator (`0..=60`).
+@inline(always)
+pub fn GeneratorType.is_known(g: GeneratorType) -> bool {
+    match g {
+        .Unknown { .. } => false,
+        _ => true,
+    }
+}
+
+/// Official SF2 §8.1.3 default numeric value for a generator operator.
+pub fn GeneratorType.default_value(g: GeneratorType) -> i32 {
+    match g {
+        .InitialFilterFc => 13500i32,
+        .DelayModLfo
+        | .DelayVibLfo
+        | .DelayModEnv
+        | .AttackModEnv
+        | .HoldModEnv
+        | .DecayModEnv
+        | .ReleaseModEnv
+        | .DelayVolEnv
+        | .AttackVolEnv
+        | .HoldVolEnv
+        | .DecayVolEnv
+        | .ReleaseVolEnv => -12000i32,
+        .Keynum | .Velocity | .OverridingRootKey => -1i32,
+        .ScaleTuning => 100i32,
+        _ => 0i32,
+    }
+}
+
+/// Returns `true` if this generator is allowed to apply additively at the Preset level
+/// (per SF2 §8.1.2 & §9.4: sample address offsets, `Keynum`, `Velocity`, `SampleModes`,
+/// `ExclusiveClass`, `OverridingRootKey`, `KeyRange`, `VelRange`, `Instrument`, `SampleId`,
+/// and unused/reserved operators are ignored at Preset level).
+pub fn GeneratorType.is_additive_at_preset(g: GeneratorType) -> bool {
+    match g {
+        .StartAddrsOffset
+        | .EndAddrsOffset
+        | .StartloopAddrsOffset
+        | .EndloopAddrsOffset
+        | .StartAddrsCoarseOffset
+        | .EndAddrsCoarseOffset
+        | .StartloopAddrsCoarseOffset
+        | .EndloopAddrsCoarseOffset
+        | .Instrument
+        | .KeyRange
+        | .VelRange
+        | .Keynum
+        | .Velocity
+        | .SampleId
+        | .SampleModes
+        | .ExclusiveClass
+        | .OverridingRootKey
+        | .Unused1
+        | .Unused2
+        | .Unused3
+        | .Unused4
+        | .Unused5
+        | .Reserved1
+        | .Reserved2
+        | .Reserved3
+        | .EndOper
+        | .Unknown { .. } => false,
+        _ => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Generator Amount & Record (`pgen` / `igen`, 4B)
+// ---------------------------------------------------------------------------
+
+/// Inclusive MIDI byte range (`lo..=hi`, used by `KeyRange` and `VelRange`).
+@derive(Copy, Eq, Show)
+pub struct GeneratorRange {
+    pub lo: u8
+    pub hi: u8
+}
+
+/// Full MIDI range `0..=127`.
+@inline(always)
+pub fn GeneratorRange.full() -> GeneratorRange {
+    GeneratorRange { lo: 0u8, hi: 127u8 }
+}
+
+/// Returns `true` if `val` falls inside `r.lo..=r.hi`.
+@inline(always)
+pub fn GeneratorRange.contains(r: GeneratorRange, val: u8) -> bool {
+    val >= r.lo && val <= r.hi
+}
+
+/// Intersect two ranges; returns `.None` if disjoint.
+@inline(always)
+pub fn GeneratorRange.intersect(r: GeneratorRange, other: GeneratorRange) -> Option<GeneratorRange> {
+    let lo: u8 = if r.lo > other.lo { r.lo } else { other.lo }
+    let hi: u8 = if r.hi < other.hi { r.hi } else { other.hi }
+    if lo <= hi {
+        .Some(GeneratorRange { lo, hi })
+    } else {
+        .None
+    }
+}
+
+/// Typed 16-bit generator amount (`genAmountType`, SF2 §8.1.1).
+@derive(Copy, Eq, Show)
+pub enum GeneratorAmount {
+    /// Pair of `u8` bounds (`KeyRange`, `VelRange`).
+    Range { lo: u8, hi: u8 }
+    /// Unsigned 16-bit index (`Instrument`, `SampleId`).
+    U16 { value: u16 }
+    /// Signed 16-bit amount (all numeric/timecent/cent/centibel generators).
+    I16 { value: i16 }
+}
+
+/// Construct a `GeneratorAmount` from raw 2-byte LE value according to `oper`.
+@inline(always)
+pub fn GeneratorAmount.from_raw(oper: GeneratorType, raw_lo: u8, raw_hi: u8) -> GeneratorAmount {
+    match oper {
+        .KeyRange | .VelRange => .Range { lo: raw_lo, hi: raw_hi },
+        .Instrument | .SampleId => {
+            let v: u16 = raw_lo.to_u16() | (raw_hi.to_u16() << 8u16)
+            .U16 { value: v }
+        }
+        _ => {
+            let v: u16 = raw_lo.to_u16() | (raw_hi.to_u16() << 8u16)
+            .I16 { value: v.to_i16() }
+        }
+    }
+}
+
+/// Convert `GeneratorAmount` back to its raw little-endian 16-bit word.
+@inline(always)
+pub fn GeneratorAmount.to_raw_u16(a: GeneratorAmount) -> u16 {
+    match a {
+        .Range { lo, hi } => lo.to_u16() | (hi.to_u16() << 8u16),
+        .U16 { value } => value,
+        .I16 { value } => value.to_u16(),
+    }
+}
+
+/// Extract `GeneratorRange` if this amount is `.Range`.
+@inline(always)
+pub fn GeneratorAmount.as_range(a: GeneratorAmount) -> Option<GeneratorRange> {
+    match a {
+        .Range { lo, hi } => .Some(GeneratorRange { lo, hi }),
+        _ => .None,
+    }
+}
+
+/// Extract `u16` if this amount is `.U16`.
+@inline(always)
+pub fn GeneratorAmount.as_u16(a: GeneratorAmount) -> Option<u16> {
+    match a {
+        .U16 { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+/// Extract `i16` if this amount is `.I16`.
+@inline(always)
+pub fn GeneratorAmount.as_i16(a: GeneratorAmount) -> Option<i16> {
+    match a {
+        .I16 { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+/// Single 4-byte SoundFont generator record (`pgen` / `igen`, SF2 §7.5 & §7.9).
+@derive(Copy, Eq, Show)
+pub struct Generator {
+    pub gen_oper: GeneratorType
+    pub amount: GeneratorAmount
+}
+
+/// Convenience constructor for a signed `i16` generator.
+@inline(always)
+pub fn Generator.i16(oper: GeneratorType, value: i16) -> Generator {
+    Generator { gen_oper: oper, amount: .I16 { value } }
+}
+
+/// Convenience constructor for an unsigned `u16` index generator (`Instrument` / `SampleId`).
+@inline(always)
+pub fn Generator.u16(oper: GeneratorType, value: u16) -> Generator {
+    Generator { gen_oper: oper, amount: .U16 { value } }
+}
+
+/// Convenience constructor for a range generator (`KeyRange` / `VelRange`).
+@inline(always)
+pub fn Generator.range(oper: GeneratorType, lo: u8, hi: u8) -> Generator {
+    Generator { gen_oper: oper, amount: .Range { lo, hi } }
+}
+
+/// Convenience constructor for `KeyRange`.
+@inline(always)
+pub fn Generator.key_range(lo: u8, hi: u8) -> Generator {
+    Generator.range(.KeyRange, lo, hi)
+}
+
+/// Convenience constructor for `VelRange`.
+@inline(always)
+pub fn Generator.vel_range(lo: u8, hi: u8) -> Generator {
+    Generator.range(.VelRange, lo, hi)
+}
+
+/// Decode a 4-byte generator at `offset` in `buf`.
+@inline(always)
+priv fn decode_generator(buf: [u8], offset: u64) -> Generator {
+    let oper_raw: u16 = load_u16_le(buf, offset)
+    let oper: GeneratorType = GeneratorType.from_raw(oper_raw)
+    let amt: GeneratorAmount = GeneratorAmount.from_raw(oper, buf[offset + 2u64], buf[offset + 3u64])
+    Generator { gen_oper: oper, amount: amt }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Modulator Enumerators & Record (`pmod` / `imod`, 10B, SF2 §8.2-§8.4)
+// ---------------------------------------------------------------------------
+
+/// General Controller palette index (SF2 §8.2.1, CC flag = 0).
+@derive(Copy, Eq, Show)
+pub enum GeneralPalette {
+    /// 0: Constant output 1 (no controller).
+    NoController
+    /// 2: MIDI Note-On velocity.
+    NoteOnVelocity
+    /// 3: MIDI Note-On key number.
+    NoteOnKeyNumber
+    /// 10: MIDI polyphonic key pressure (aftertouch).
+    PolyPressure
+    /// 13: MIDI channel pressure (aftertouch).
+    ChannelPressure
+    /// 14: MIDI pitch wheel.
+    PitchWheel
+    /// 16: MIDI RPN 0 pitch wheel sensitivity.
+    PitchWheelSensitivity
+    /// 127: Output of another modulator (source only).
+    Link
+    /// Unrecognized general controller index.
+    Unknown { raw: u8 }
+}
+
+/// Decode a 7-bit General Controller index.
+@inline(always)
+pub fn GeneralPalette.from_raw(raw: u8) -> GeneralPalette {
+    match raw {
+        0u8 => .NoController,
+        2u8 => .NoteOnVelocity,
+        3u8 => .NoteOnKeyNumber,
+        10u8 => .PolyPressure,
+        13u8 => .ChannelPressure,
+        14u8 => .PitchWheel,
+        16u8 => .PitchWheelSensitivity,
+        127u8 => .Link,
+        _ => .Unknown { raw },
+    }
+}
+
+/// Encode `GeneralPalette` back to its 7-bit index.
+@inline(always)
+pub fn GeneralPalette.to_raw(p: GeneralPalette) -> u8 {
+    match p {
+        .NoController => 0u8,
+        .NoteOnVelocity => 2u8,
+        .NoteOnKeyNumber => 3u8,
+        .PolyPressure => 10u8,
+        .ChannelPressure => 13u8,
+        .PitchWheel => 14u8,
+        .PitchWheelSensitivity => 16u8,
+        .Link => 127u8,
+        .Unknown { raw } => raw & 0x7Fu8,
+    }
+}
+
+/// Controller palette selector (SF2 §8.2.1).
+@derive(Copy, Eq, Show)
+pub enum ControllerPalette {
+    General { palette: GeneralPalette }
+    Midi { cc: u8 }
+}
+
+/// Modulator source direction (`D` bit 8, SF2 §8.2.2).
+@derive(Copy, Eq, Show)
+pub enum SourceDirection {
+    Positive
+    Negative
+}
+
+/// Modulator source polarity (`P` bit 9, SF2 §8.2.3).
+@derive(Copy, Eq, Show)
+pub enum SourcePolarity {
+    Unipolar
+    Bipolar
+}
+
+/// Modulator source continuity curve (`Type` bits 10..15, SF2 §8.2.4).
+@derive(Copy, Eq, Show)
+pub enum SourceType {
+    Linear
+    Concave
+    Convex
+    Switch
+    Unknown { raw: u8 }
+}
+
+@inline(always)
+pub fn SourceType.from_raw(raw: u8) -> SourceType {
+    match raw {
+        0u8 => .Linear,
+        1u8 => .Concave,
+        2u8 => .Convex,
+        3u8 => .Switch,
+        _ => .Unknown { raw },
+    }
+}
+
+@inline(always)
+pub fn SourceType.to_raw(st: SourceType) -> u8 {
+    match st {
+        .Linear => 0u8,
+        .Concave => 1u8,
+        .Convex => 2u8,
+        .Switch => 3u8,
+        .Unknown { raw } => raw & 0x3Fu8,
+    }
+}
+
+/// Decoded 16-bit SF2 Modulator Source Enumerator (SF2 §8.2).
+@derive(Copy, Eq, Show)
+pub struct ModulatorSource {
+    pub index: u8
+    pub palette: ControllerPalette
+    pub direction: SourceDirection
+    pub polarity: SourcePolarity
+    pub source_type: SourceType
+}
+
+/// Decode a raw 16-bit modulator source enumerator bitfield.
+@inline(always)
+pub fn ModulatorSource.from_raw(raw: u16) -> ModulatorSource {
+    let index: u8 = (raw & 0x7Fu16).to_u8()
+    let palette: ControllerPalette = if (raw & 0x0080u16) != 0u16 {
+        .Midi { cc: index }
+    } else {
+        .General { palette: GeneralPalette.from_raw(index) }
+    }
+    let direction: SourceDirection = if (raw & 0x0100u16) != 0u16 {
+        .Negative
+    } else {
+        .Positive
+    }
+    let polarity: SourcePolarity = if (raw & 0x0200u16) != 0u16 {
+        .Bipolar
+    } else {
+        .Unipolar
+    }
+    let st_raw: u8 = ((raw >> 10u16) & 0x3Fu16).to_u8()
+    ModulatorSource {
+        index,
+        palette,
+        direction,
+        polarity,
+        source_type: SourceType.from_raw(st_raw),
+    }
+}
+
+/// Encode `ModulatorSource` back to its 16-bit SF2 bitfield.
+@inline(always)
+pub fn ModulatorSource.to_raw(ms: ModulatorSource) -> u16 {
+    let idx: u16 = match ms.palette {
+        .General { palette } => palette.to_raw().to_u16(),
+        .Midi { cc } => (cc & 0x7Fu8).to_u16() | 0x0080u16,
+    }
+    let dir: u16 = match ms.direction {
+        .Positive => 0u16,
+        .Negative => 0x0100u16,
+    }
+    let pol: u16 = match ms.polarity {
+        .Unipolar => 0u16,
+        .Bipolar => 0x0200u16,
+    }
+    let st: u16 = (ms.source_type.to_raw().to_u16() & 0x3Fu16) << 10u16
+    idx | dir | pol | st
+}
+
+/// Constant `NoController` modulator source (`0x0000`).
+@inline(always)
+pub fn ModulatorSource.no_controller() -> ModulatorSource {
+    ModulatorSource.from_raw(0u16)
+}
+
+/// Returns `true` if the MIDI CC palette bit is set.
+@inline(always)
+pub fn ModulatorSource.is_cc(ms: ModulatorSource) -> bool {
+    match ms.palette {
+        .Midi { .. } => true,
+        .General { .. } => false,
+    }
+}
+
+/// Modulator transform enumerator (SF2 §8.3).
+@derive(Copy, Eq, Show)
+pub enum ModulatorTransform {
+    /// 0: Linear pass-through.
+    Linear
+    /// 2: Absolute value `|x|`.
+    Absolute
+}
+
+@inline(always)
+pub fn ModulatorTransform.from_raw(raw: u16) -> ModulatorTransform fails { Sf2Error } {
+    if raw == 0u16 {
+        .Linear
+    } else if raw == 2u16 {
+        .Absolute
+    } else {
+        fail .UnknownModulatorTransform { raw }
+    }
+}
+
+@inline(always)
+pub fn ModulatorTransform.to_raw(t: ModulatorTransform) -> u16 {
+    match t {
+        .Linear => 0u16,
+        .Absolute => 2u16,
+    }
+}
+
+/// Single 10-byte SoundFont modulator record (`pmod` / `imod`, SF2 §7.4 & §7.8).
+@derive(Copy, Eq, Show)
+pub struct Modulator {
+    pub src_oper: ModulatorSource
+    pub dest_oper: GeneratorType
+    pub amount: i16
+    pub amt_src_oper: ModulatorSource
+    pub trans_oper: ModulatorTransform
+}
+
+/// Decode a validated 10-byte modulator record at `offset` in `buf`.
+@inline(always)
+priv fn decode_modulator_unchecked(buf: [u8], offset: u64) -> Modulator {
+    let src_raw: u16 = load_u16_le(buf, offset)
+    let dest_raw: u16 = load_u16_le(buf, offset + 2u64)
+    let amount: i16 = load_i16_le(buf, offset + 4u64)
+    let amt_src_raw: u16 = load_u16_le(buf, offset + 6u64)
+    let trans_raw: u16 = load_u16_le(buf, offset + 8u64)
+    let trans_oper: ModulatorTransform = if trans_raw == 2u16 { .Absolute } else { .Linear }
+    Modulator {
+        src_oper: ModulatorSource.from_raw(src_raw),
+        dest_oper: GeneratorType.from_raw(dest_raw),
+        amount,
+        amt_src_oper: ModulatorSource.from_raw(amt_src_raw),
+        trans_oper,
+    }
+}
+
+/// Standard SF2 §8.4.1 default modulator: Note-On Velocity -> Initial Attenuation (960 cB concave).
+pub fn default_mod_vel_to_attenuation() -> Modulator {
+    Modulator {
+        src_oper: ModulatorSource.from_raw(0x0502u16), // NoteOnVelocity, Negative, Unipolar, Concave
+        dest_oper: .InitialAttenuation,
+        amount: 960i16,
+        amt_src_oper: ModulatorSource.no_controller(),
+        trans_oper: .Linear,
+    }
+}
+
+/// Standard SF2 §8.4.2 default modulator: Note-On Velocity -> Initial Filter Fc (-2400 cents linear).
+pub fn default_mod_vel_to_filter() -> Modulator {
+    Modulator {
+        src_oper: ModulatorSource.from_raw(0x0102u16), // NoteOnVelocity, Negative, Unipolar, Linear
+        dest_oper: .InitialFilterFc,
+        amount: -2400i16,
+        amt_src_oper: ModulatorSource.no_controller(),
+        trans_oper: .Linear,
+    }
+}
+
+/// Standard SF2 §8.4.4 default modulator: CC1 Mod Wheel -> VibLfoToPitch (50 cents linear).
+pub fn default_mod_cc1_to_vibrato() -> Modulator {
+    Modulator {
+        src_oper: ModulatorSource.from_raw(0x0081u16), // CC 1, Positive, Unipolar, Linear
+        dest_oper: .VibLfoToPitch,
+        amount: 50i16,
+        amt_src_oper: ModulatorSource.no_controller(),
+        trans_oper: .Linear,
+    }
+}
+
+/// Standard SF2 §8.4.5 default modulator: CC7 Channel Volume -> Initial Attenuation (960 cB concave).
+pub fn default_mod_cc7_to_attenuation() -> Modulator {
+    Modulator {
+        src_oper: ModulatorSource.from_raw(0x0587u16), // CC 7, Negative, Unipolar, Concave
+        dest_oper: .InitialAttenuation,
+        amount: 960i16,
+        amt_src_oper: ModulatorSource.no_controller(),
+        trans_oper: .Linear,
+    }
+}
+
+/// Standard SF2 §8.4.6 default modulator: CC10 Pan -> Pan (500 tenths of %, bipolar linear).
+pub fn default_mod_cc10_to_pan() -> Modulator {
+    Modulator {
+        src_oper: ModulatorSource.from_raw(0x028Au16), // CC 10, Positive, Bipolar, Linear
+        dest_oper: .Pan,
+        amount: 500i16,
+        amt_src_oper: ModulatorSource.no_controller(),
+        trans_oper: .Linear,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. SampleLink & Hydra Record Views (`phdr`, `pbag`/`ibag`, `inst`, `shdr`)
+// ---------------------------------------------------------------------------
+
+/// Sample link & channel type flags (`sfSampleType`, SF2 §7.10 + SF3 Vorbis extensions).
+@derive(Copy, Eq, Show)
+pub enum SampleLink {
+    None
+    Mono
+    Right
+    Left
+    Linked
+    RomMono
+    RomRight
+    RomLeft
+    RomLinked
+    VorbisMono
+    VorbisRight
+    VorbisLeft
+    VorbisLinked
+}
+
+/// Decode a raw 16-bit `sfSampleType` field.
+pub fn SampleLink.from_raw(raw: u16) -> SampleLink fails { Sf2Error } {
+    match raw {
+        0u16 => .None,
+        1u16 => .Mono,
+        2u16 => .Right,
+        4u16 => .Left,
+        8u16 => .Linked,
+        0x8001u16 => .RomMono,
+        0x8002u16 => .RomRight,
+        0x8004u16 => .RomLeft,
+        0x8008u16 => .RomLinked,
+        0x0011u16 => .VorbisMono,
+        0x0012u16 => .VorbisRight,
+        0x0014u16 => .VorbisLeft,
+        0x0018u16 => .VorbisLinked,
+        _ => fail .UnknownSampleType { raw },
+    }
+}
+
+/// Encode `SampleLink` back to its 16-bit SF2 wire code.
+pub fn SampleLink.to_raw(sl: SampleLink) -> u16 {
+    match sl {
+        .None => 0u16,
+        .Mono => 1u16,
+        .Right => 2u16,
+        .Left => 4u16,
+        .Linked => 8u16,
+        .RomMono => 0x8001u16,
+        .RomRight => 0x8002u16,
+        .RomLeft => 0x8004u16,
+        .RomLinked => 0x8008u16,
+        .VorbisMono => 0x0011u16,
+        .VorbisRight => 0x0012u16,
+        .VorbisLeft => 0x0014u16,
+        .VorbisLinked => 0x0018u16,
+    }
+}
+
+@inline(always)
+pub fn SampleLink.is_mono(sl: SampleLink) -> bool {
+    match sl {
+        .Mono | .RomMono | .VorbisMono => true,
+        _ => false,
+    }
+}
+
+@inline(always)
+pub fn SampleLink.is_right(sl: SampleLink) -> bool {
+    match sl {
+        .Right | .RomRight | .VorbisRight => true,
+        _ => false,
+    }
+}
+
+@inline(always)
+pub fn SampleLink.is_left(sl: SampleLink) -> bool {
+    match sl {
+        .Left | .RomLeft | .VorbisLeft => true,
+        _ => false,
+    }
+}
+
+@inline(always)
+pub fn SampleLink.is_linked(sl: SampleLink) -> bool {
+    match sl {
+        .Linked | .RomLinked | .VorbisLinked => true,
+        _ => false,
+    }
+}
+
+@inline(always)
+pub fn SampleLink.is_rom(sl: SampleLink) -> bool {
+    match sl {
+        .RomMono | .RomRight | .RomLeft | .RomLinked => true,
+        _ => false,
+    }
+}
+
+@inline(always)
+pub fn SampleLink.is_vorbis(sl: SampleLink) -> bool {
+    match sl {
+        .VorbisMono | .VorbisRight | .VorbisLeft | .VorbisLinked => true,
+        _ => false,
+    }
+}
+
+/// 4-byte zone bag index record (`pbag` / `ibag`, SF2 §7.3 & §7.7).
+@derive(Copy, Eq, Show)
+pub struct ZoneBag {
+    pub gen_index: u16
+    pub mod_index: u16
+}
+
+/// Zero-copy view of a 38-byte Preset Header (`phdr`, SF2 §7.2).
+@derive(Copy)
+pub struct PresetHeaderView {
+    /// Zero-based index of this preset within `phdr`.
+    pub index: u32
+    /// Raw 20-byte ASCII name field.
+    pub raw_name: [u8]
+    /// NUL- and trailing-whitespace-trimmed preset name slice.
+    pub name: [u8]
+    /// MIDI preset (program) number (`0..=127`).
+    pub preset: u16
+    /// MIDI bank number (`0..=128`; `128` = percussion).
+    pub bank: u16
+    /// Starting index into `pbag`.
+    pub bag_index: u16
+    /// Exclusive ending index into `pbag` (derived from next `phdr` record).
+    pub bag_end: u16
+    /// Reserved library field.
+    pub library: u32
+    /// Reserved genre field.
+    pub genre: u32
+    /// Reserved morphology field.
+    pub morphology: u32
+}
+
+/// Number of preset zones belonging to this preset.
+@inline(always)
+pub fn PresetHeaderView.zone_count(p: PresetHeaderView) -> u32 {
+    if p.bag_end >= p.bag_index {
+        (p.bag_end - p.bag_index).to_u32()
+    } else {
+        0u32
+    }
+}
+
+/// Zero-copy view of a 22-byte Instrument Header (`inst`, SF2 §7.6).
+@derive(Copy)
+pub struct InstrumentHeaderView {
+    /// Zero-based index of this instrument within `inst`.
+    pub index: u32
+    /// Raw 20-byte ASCII name field.
+    pub raw_name: [u8]
+    /// NUL- and trailing-whitespace-trimmed instrument name slice.
+    pub name: [u8]
+    /// Starting index into `ibag`.
+    pub bag_index: u16
+    /// Exclusive ending index into `ibag` (derived from next `inst` record).
+    pub bag_end: u16
+}
+
+/// Number of instrument zones belonging to this instrument.
+@inline(always)
+pub fn InstrumentHeaderView.zone_count(ih: InstrumentHeaderView) -> u32 {
+    if ih.bag_end >= ih.bag_index {
+        (ih.bag_end - ih.bag_index).to_u32()
+    } else {
+        0u32
+    }
+}
+
+/// Zero-copy view of a 46-byte Sample Header (`shdr`, SF2 §7.10).
+@derive(Copy)
+pub struct SampleHeaderView {
+    /// Zero-based index of this sample within `shdr`.
+    pub index: u32
+    /// Raw 20-byte ASCII name field.
+    pub raw_name: [u8]
+    /// NUL- and trailing-whitespace-trimmed sample name slice.
+    pub name: [u8]
+    /// Sample start point offset into `smpl` (in sample points).
+    pub start: u32
+    /// Sample end point offset into `smpl` (in sample points).
+    pub end: u32
+    /// Loop start point offset into `smpl` (in sample points).
+    pub start_loop: u32
+    /// Loop end point offset into `smpl` (in sample points).
+    pub end_loop: u32
+    /// Sample rate in Hz (e.g., 44100).
+    pub sample_rate: u32
+    /// MIDI root pitch (`0..=127`, or `255` = unpitched).
+    pub original_pitch: u8
+    /// Pitch correction in cents (`-99..=99`).
+    pub pitch_correction: i8
+    /// Linked stereo/linked partner sample header index.
+    pub sample_link: u16
+    /// Sample channel/ROM/Vorbis type (`SampleLink`).
+    pub sample_type: SampleLink
+}
+
+/// Number of sample points in this sample (`end - start`).
+@inline(always)
+pub fn SampleHeaderView.len_samples(sh: SampleHeaderView) -> u32 {
+    if sh.end >= sh.start { sh.end - sh.start } else { 0u32 }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Strict Hydra Validation (`validate_hydra`, Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+priv fn check_terminal_name(raw_name: [u8], b0: u8, b1: u8, b2: u8, sub: HydraSubChunk) fails { Sf2Error } {
+    let trimmed: [u8] = trim_nul_end_ws(raw_name)
+    if trimmed.len() != 3u64 || trimmed[0u64] != b0 || trimmed[1u64] != b1 || trimmed[2u64] != b2 {
+        fail .InvalidTerminalName { subchunk: sub }
+    }
+}
+
+priv fn validate_record_chunk(span: ByteSpan, rec_size: u32, sub: HydraSubChunk) -> u32 fails { Sf2Error } {
+    if span.len == 0u32 || (span.len % rec_size) != 0u32 {
+        fail .InvalidRecordChunkSize { subchunk: sub, size: span.len }
+    }
+    span.len / rec_size
+}
+
+/// Validate all 9 Hydra sub-chunks on `Sf2View` with 0 heap allocations:
+/// - Exact record-size multiples and mandatory terminal sentinel records
+/// - Terminal names (`EOP`, `EOI`, `EOS`) when `opts.strict_terminals` is true
+/// - Monotonicity & bounds of `phdr.bag_index`, `pbag.{gen,mod}_index`, `inst.bag_index`, `ibag.{gen,mod}_index`
+/// - Valid `ModulatorTransform` & `dest_oper` on non-terminal modulators
+/// - Valid `SampleLink` and RAM sample bounds (`start <= start_loop <= end_loop <= end <= num_samples`)
+priv fn validate_hydra(view: Sf2View, opts: Sf2ParseOptions) fails { Sf2Error } {
+    let phdr_count: u32 = validate_record_chunk(view.phdr_span, PHDR_RECORD_SIZE, .Phdr)?
+    let pbag_count: u32 = validate_record_chunk(view.pbag_span, BAG_RECORD_SIZE, .Pbag)?
+    let pmod_count: u32 = validate_record_chunk(view.pmod_span, MOD_RECORD_SIZE, .Pmod)?
+    let pgen_count: u32 = validate_record_chunk(view.pgen_span, GEN_RECORD_SIZE, .Pgen)?
+    let inst_count: u32 = validate_record_chunk(view.inst_span, INST_RECORD_SIZE, .Inst)?
+    let ibag_count: u32 = validate_record_chunk(view.ibag_span, BAG_RECORD_SIZE, .Ibag)?
+    let imod_count: u32 = validate_record_chunk(view.imod_span, MOD_RECORD_SIZE, .Imod)?
+    let igen_count: u32 = validate_record_chunk(view.igen_span, GEN_RECORD_SIZE, .Igen)?
+    let shdr_count: u32 = validate_record_chunk(view.shdr_span, SHDR_RECORD_SIZE, .Shdr)?
+
+    // Terminal name checks (SF2 §7.2, §7.6, §7.10)
+    let phdr: [u8] = view.phdr_bytes()
+    let inst: [u8] = view.inst_bytes()
+    let shdr: [u8] = view.shdr_bytes()
+
+    if opts.strict_terminals {
+        let last_p: u64 = (phdr_count - 1u32).to_u64() * PHDR_RECORD_SIZE.to_u64()
+        check_terminal_name(phdr[last_p..last_p + SF2_NAME_LEN], 0x45u8, 0x4Fu8, 0x50u8, .Phdr)? // "EOP"
+
+        let last_i: u64 = (inst_count - 1u32).to_u64() * INST_RECORD_SIZE.to_u64()
+        check_terminal_name(inst[last_i..last_i + SF2_NAME_LEN], 0x45u8, 0x4Fu8, 0x49u8, .Inst)? // "EOI"
+
+        let last_s: u64 = (shdr_count - 1u32).to_u64() * SHDR_RECORD_SIZE.to_u64()
+        check_terminal_name(shdr[last_s..last_s + SF2_NAME_LEN], 0x45u8, 0x4Fu8, 0x53u8, .Shdr)? // "EOS"
+    }
+
+    // Validate phdr.bag_index monotonicity & bounds (<= pbag_count - 1)
+    let max_pbag: u32 = pbag_count - 1u32
+    let prev_pbag: u32 = 0u32
+    let pi: u32 = 0u32
+    while pi < phdr_count {
+        let off: u64 = pi.to_u64() * PHDR_RECORD_SIZE.to_u64()
+        let bag_idx: u32 = load_u16_le(phdr, off + 24u64).to_u32()
+        if bag_idx < prev_pbag {
+            fail .NonMonotonicIndex { subchunk: .Phdr, record_index: pi }
+        }
+        if bag_idx > max_pbag {
+            fail .IndexOutOfBounds { subchunk: .Phdr, index: bag_idx, limit: max_pbag }
+        }
+        prev_pbag = bag_idx
+        pi += 1u32
+    }
+
+    // Validate pbag.{gen_index, mod_index} monotonicity & bounds
+    let pbag: [u8] = view.pbag_bytes()
+    let max_pgen: u32 = pgen_count - 1u32
+    let max_pmod: u32 = pmod_count - 1u32
+    let prev_pgen: u32 = 0u32
+    let prev_pmod: u32 = 0u32
+    let pbi: u32 = 0u32
+    while pbi < pbag_count {
+        let off: u64 = pbi.to_u64() * BAG_RECORD_SIZE.to_u64()
+        let g_idx: u32 = load_u16_le(pbag, off).to_u32()
+        let m_idx: u32 = load_u16_le(pbag, off + 2u64).to_u32()
+        if g_idx < prev_pgen || m_idx < prev_pmod {
+            fail .NonMonotonicIndex { subchunk: .Pbag, record_index: pbi }
+        }
+        if g_idx > max_pgen {
+            fail .IndexOutOfBounds { subchunk: .Pbag, index: g_idx, limit: max_pgen }
+        }
+        if m_idx > max_pmod {
+            fail .IndexOutOfBounds { subchunk: .Pbag, index: m_idx, limit: max_pmod }
+        }
+        prev_pgen = g_idx
+        prev_pmod = m_idx
+        pbi += 1u32
+    }
+
+    // Validate pmod non-terminal records
+    let pmod: [u8] = view.pmod_bytes()
+    let pmi: u32 = 0u32
+    while pmi + 1u32 < pmod_count {
+        let off: u64 = pmi.to_u64() * MOD_RECORD_SIZE.to_u64()
+        let dest_raw: u16 = load_u16_le(pmod, off + 2u64)
+        if dest_raw > 60u16 {
+            fail .UnknownModulatorDest { raw: dest_raw }
+        }
+        let trans_raw: u16 = load_u16_le(pmod, off + 8u64)
+        let _ = ModulatorTransform.from_raw(trans_raw)?
+        pmi += 1u32
+    }
+
+    // Validate inst.bag_index monotonicity & bounds (<= ibag_count - 1)
+    let max_ibag: u32 = ibag_count - 1u32
+    let prev_ibag: u32 = 0u32
+    let ii: u32 = 0u32
+    while ii < inst_count {
+        let off: u64 = ii.to_u64() * INST_RECORD_SIZE.to_u64()
+        let bag_idx: u32 = load_u16_le(inst, off + 20u64).to_u32()
+        if bag_idx < prev_ibag {
+            fail .NonMonotonicIndex { subchunk: .Inst, record_index: ii }
+        }
+        if bag_idx > max_ibag {
+            fail .IndexOutOfBounds { subchunk: .Inst, index: bag_idx, limit: max_ibag }
+        }
+        prev_ibag = bag_idx
+        ii += 1u32
+    }
+
+    // Validate ibag.{gen_index, mod_index} monotonicity & bounds
+    let ibag: [u8] = view.ibag_bytes()
+    let max_igen: u32 = igen_count - 1u32
+    let max_imod: u32 = imod_count - 1u32
+    let prev_igen: u32 = 0u32
+    let prev_imod: u32 = 0u32
+    let ibi: u32 = 0u32
+    while ibi < ibag_count {
+        let off: u64 = ibi.to_u64() * BAG_RECORD_SIZE.to_u64()
+        let g_idx: u32 = load_u16_le(ibag, off).to_u32()
+        let m_idx: u32 = load_u16_le(ibag, off + 2u64).to_u32()
+        if g_idx < prev_igen || m_idx < prev_imod {
+            fail .NonMonotonicIndex { subchunk: .Ibag, record_index: ibi }
+        }
+        if g_idx > max_igen {
+            fail .IndexOutOfBounds { subchunk: .Ibag, index: g_idx, limit: max_igen }
+        }
+        if m_idx > max_imod {
+            fail .IndexOutOfBounds { subchunk: .Ibag, index: m_idx, limit: max_imod }
+        }
+        prev_igen = g_idx
+        prev_imod = m_idx
+        ibi += 1u32
+    }
+
+    // Validate imod non-terminal records
+    let imod: [u8] = view.imod_bytes()
+    let imi: u32 = 0u32
+    while imi + 1u32 < imod_count {
+        let off: u64 = imi.to_u64() * MOD_RECORD_SIZE.to_u64()
+        let dest_raw: u16 = load_u16_le(imod, off + 2u64)
+        if dest_raw > 60u16 {
+            fail .UnknownModulatorDest { raw: dest_raw }
+        }
+        let trans_raw: u16 = load_u16_le(imod, off + 8u64)
+        let _ = ModulatorTransform.from_raw(trans_raw)?
+        imi += 1u32
+    }
+
+    // Validate shdr records (SampleLink + RAM sample bounds)
+    let num_samples: u32 = view.sample_point_count()
+    let real_samples: u32 = shdr_count - 1u32
+    let si: u32 = 0u32
+    while si < shdr_count {
+        let off: u64 = si.to_u64() * SHDR_RECORD_SIZE.to_u64()
+        let st_raw: u16 = load_u16_le(shdr, off + 44u64)
+        let st: SampleLink = SampleLink.from_raw(st_raw)?
+        if opts.validate_sample_bounds && si < real_samples && !st.is_rom() && !st.is_vorbis() && st != .None {
+            let start: u32 = load_u32_le(shdr, off + 20u64)
+            let end: u32 = load_u32_le(shdr, off + 24u64)
+            let start_loop: u32 = load_u32_le(shdr, off + 28u64)
+            let end_loop: u32 = load_u32_le(shdr, off + 32u64)
+            if start > end || end > num_samples {
+                fail .InvalidSampleBounds { sample_index: si }
+            }
+            if start_loop != 0u32 || end_loop != 0u32 {
+                if start_loop < start || start_loop > end_loop || end_loop > end {
+                    fail .InvalidSampleBounds { sample_index: si }
+                }
+            }
+        }
+        si += 1u32
+    }
+
+    // Validate pgen Instrument references & igen SampleID references when strict_terminals is on
+    let real_insts: u32 = inst_count - 1u32
+    let pgen: [u8] = view.pgen_bytes()
+    let pgi: u32 = 0u32
+    while pgi + 1u32 < pgen_count {
+        let off: u64 = pgi.to_u64() * GEN_RECORD_SIZE.to_u64()
+        let oper_raw: u16 = load_u16_le(pgen, off)
+        if oper_raw == 41u16 {
+            let inst_id: u32 = load_u16_le(pgen, off + 2u64).to_u32()
+            if inst_id >= real_insts {
+                fail .IndexOutOfBounds { subchunk: .Pgen, index: inst_id, limit: real_insts }
+            }
+        }
+        pgi += 1u32
+    }
+
+    let igen: [u8] = view.igen_bytes()
+    let igi: u32 = 0u32
+    while igi + 1u32 < igen_count {
+        let off: u64 = igi.to_u64() * GEN_RECORD_SIZE.to_u64()
+        let oper_raw: u16 = load_u16_le(igen, off)
+        if oper_raw == 53u16 {
+            let sample_id: u32 = load_u16_le(igen, off + 2u64).to_u32()
+            if sample_id >= real_samples {
+                fail .IndexOutOfBounds { subchunk: .Igen, index: sample_id, limit: real_samples }
+            }
+        }
+        igi += 1u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Zero-Alloc `@derive(Copy)` Streaming Iterators & ZoneView
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over `Generator` records in a zone (`pgen` or `igen`).
+@derive(Copy)
+pub struct GeneratorIter {
+    priv buf: [u8]
+    priv idx: u32
+    priv end: u32
+}
+
+@inline(always)
+pub fn GeneratorIter.remaining(it: GeneratorIter) -> u32 {
+    if it.end >= it.idx { it.end - it.idx } else { 0u32 }
+}
+
+@inline(always)
+pub fn GeneratorIter.next(mut it: GeneratorIter) -> Option<Generator> {
+    if it.idx >= it.end {
+        return .None
+    }
+    let off: u64 = it.idx.to_u64() * GEN_RECORD_SIZE.to_u64()
+    it.idx += 1u32
+    .Some(decode_generator(it.buf, off))
+}
+
+/// Zero-allocation iterator over `Modulator` records in a zone (`pmod` or `imod`).
+@derive(Copy)
+pub struct ModulatorIter {
+    priv buf: [u8]
+    priv idx: u32
+    priv end: u32
+}
+
+@inline(always)
+pub fn ModulatorIter.remaining(it: ModulatorIter) -> u32 {
+    if it.end >= it.idx { it.end - it.idx } else { 0u32 }
+}
+
+@inline(always)
+pub fn ModulatorIter.next(mut it: ModulatorIter) -> Option<Modulator> {
+    if it.idx >= it.end {
+        return .None
+    }
+    let off: u64 = it.idx.to_u64() * MOD_RECORD_SIZE.to_u64()
+    it.idx += 1u32
+    .Some(decode_modulator_unchecked(it.buf, off))
+}
+
+/// Zero-allocation view of a single Preset or Instrument zone.
+@derive(Copy)
+pub struct ZoneView {
+    /// Zero-based index of this zone within its parent preset/instrument.
+    pub zone_index: u32
+    /// `true` if this is a Preset zone (`pbag`/`pgen`/`pmod`), `false` for Instrument zone.
+    pub is_preset_zone: bool
+    priv gen_buf: [u8]
+    priv gen_start: u32
+    priv gen_end: u32
+    priv mod_buf: [u8]
+    priv mod_start: u32
+    priv mod_end: u32
+}
+
+/// Number of generator records in this zone.
+@inline(always)
+pub fn ZoneView.gen_count(z: ZoneView) -> u32 {
+    if z.gen_end >= z.gen_start { z.gen_end - z.gen_start } else { 0u32 }
+}
+
+/// Number of modulator records in this zone.
+@inline(always)
+pub fn ZoneView.mod_count(z: ZoneView) -> u32 {
+    if z.mod_end >= z.mod_start { z.mod_end - z.mod_start } else { 0u32 }
+}
+
+/// Zero-alloc iterator over this zone's generators.
+@inline(always)
+pub fn ZoneView.generators(z: ZoneView) -> GeneratorIter {
+    GeneratorIter { buf: z.gen_buf, idx: z.gen_start, end: z.gen_end }
+}
+
+/// Zero-alloc iterator over this zone's modulators.
+@inline(always)
+pub fn ZoneView.modulators(z: ZoneView) -> ModulatorIter {
+    ModulatorIter { buf: z.mod_buf, idx: z.mod_start, end: z.mod_end }
+}
+
+/// Extract `KeyRange` (`oper = 43`) if present in this zone.
+pub fn ZoneView.key_range(z: ZoneView) -> Option<GeneratorRange> {
+    let it: GeneratorIter = z.generators()
+    loop {
+        let .Some(g) = it.next() else { break }
+        if g.gen_oper == .KeyRange {
+            return g.amount.as_range()
+        }
+    }
+    .None
+}
+
+/// Extract `VelRange` (`oper = 44`) if present in this zone.
+pub fn ZoneView.vel_range(z: ZoneView) -> Option<GeneratorRange> {
+    let it: GeneratorIter = z.generators()
+    loop {
+        let .Some(g) = it.next() else { break }
+        if g.gen_oper == .VelRange {
+            return g.amount.as_range()
+        }
+    }
+    .None
+}
+
+/// Extract `Instrument` index (`oper = 41`) if present (Preset local zone).
+pub fn ZoneView.instrument_id(z: ZoneView) -> Option<u16> {
+    let it: GeneratorIter = z.generators()
+    loop {
+        let .Some(g) = it.next() else { break }
+        if g.gen_oper == .Instrument {
+            return g.amount.as_u16()
+        }
+    }
+    .None
+}
+
+/// Extract `SampleId` index (`oper = 53`) if present (Instrument local zone).
+pub fn ZoneView.sample_id(z: ZoneView) -> Option<u16> {
+    let it: GeneratorIter = z.generators()
+    loop {
+        let .Some(g) = it.next() else { break }
+        if g.gen_oper == .SampleId {
+            return g.amount.as_u16()
+        }
+    }
+    .None
+}
+
+/// Returns `true` if this zone is a Global Zone per SF2 §7.3 & §7.9
+/// (zone index `0` without an `Instrument` [preset] or `SampleId` [instrument] generator).
+pub fn ZoneView.is_global(z: ZoneView) -> bool {
+    if z.zone_index != 0u32 {
+        return false
+    }
+    if z.is_preset_zone {
+        z.instrument_id().is_none()
+    } else {
+        z.sample_id().is_none()
+    }
+}
+
+/// Zero-allocation iterator over the zones of a Preset or Instrument.
+@derive(Copy)
+pub struct ZoneIter {
+    priv is_preset_zone: bool
+    priv bag_buf: [u8]
+    priv gen_buf: [u8]
+    priv mod_buf: [u8]
+    priv start_bag: u32
+    priv idx: u32
+    priv end: u32
+}
+
+@inline(always)
+pub fn ZoneIter.remaining(it: ZoneIter) -> u32 {
+    if it.end >= it.idx { it.end - it.idx } else { 0u32 }
+}
+
+pub fn ZoneIter.next(mut it: ZoneIter) -> Option<ZoneView> {
+    if it.idx >= it.end {
+        return .None
+    }
+    let off_curr: u64 = it.idx.to_u64() * BAG_RECORD_SIZE.to_u64()
+    let off_next: u64 = (it.idx + 1u32).to_u64() * BAG_RECORD_SIZE.to_u64()
+    let gen_start: u32 = load_u16_le(it.bag_buf, off_curr).to_u32()
+    let mod_start: u32 = load_u16_le(it.bag_buf, off_curr + 2u64).to_u32()
+    let gen_end: u32 = load_u16_le(it.bag_buf, off_next).to_u32()
+    let mod_end: u32 = load_u16_le(it.bag_buf, off_next + 2u64).to_u32()
+    let zidx: u32 = it.idx - it.start_bag
+    it.idx += 1u32
+    .Some(ZoneView {
+        zone_index: zidx,
+        is_preset_zone: it.is_preset_zone,
+        gen_buf: it.gen_buf,
+        gen_start,
+        gen_end,
+        mod_buf: it.mod_buf,
+        mod_start,
+        mod_end,
+    })
+}
+
+/// Zero-allocation iterator over real Preset Headers (`phdr`, excluding `"EOP"`).
+@derive(Copy)
+pub struct PresetIter {
+    priv buf: [u8]
+    priv idx: u32
+    priv count: u32
+}
+
+@inline(always)
+pub fn PresetIter.remaining(it: PresetIter) -> u32 {
+    if it.count >= it.idx { it.count - it.idx } else { 0u32 }
+}
+
+priv fn decode_preset_header(buf: [u8], idx: u32) -> PresetHeaderView {
+    let off: u64 = idx.to_u64() * PHDR_RECORD_SIZE.to_u64()
+    let next_off: u64 = (idx + 1u32).to_u64() * PHDR_RECORD_SIZE.to_u64()
+    let raw_name: [u8] = buf[off..off + SF2_NAME_LEN]
+    PresetHeaderView {
+        index: idx,
+        raw_name,
+        name: trim_nul_end_ws(raw_name),
+        preset: load_u16_le(buf, off + 20u64),
+        bank: load_u16_le(buf, off + 22u64),
+        bag_index: load_u16_le(buf, off + 24u64),
+        bag_end: load_u16_le(buf, next_off + 24u64),
+        library: load_u32_le(buf, off + 26u64),
+        genre: load_u32_le(buf, off + 30u64),
+        morphology: load_u32_le(buf, off + 34u64),
+    }
+}
+
+pub fn PresetIter.next(mut it: PresetIter) -> Option<PresetHeaderView> {
+    if it.idx >= it.count {
+        return .None
+    }
+    let out: PresetHeaderView = decode_preset_header(it.buf, it.idx)
+    it.idx += 1u32
+    .Some(out)
+}
+
+/// Zero-allocation iterator over real Instrument Headers (`inst`, excluding `"EOI"`).
+@derive(Copy)
+pub struct InstrumentIter {
+    priv buf: [u8]
+    priv idx: u32
+    priv count: u32
+}
+
+@inline(always)
+pub fn InstrumentIter.remaining(it: InstrumentIter) -> u32 {
+    if it.count >= it.idx { it.count - it.idx } else { 0u32 }
+}
+
+priv fn decode_instrument_header(buf: [u8], idx: u32) -> InstrumentHeaderView {
+    let off: u64 = idx.to_u64() * INST_RECORD_SIZE.to_u64()
+    let next_off: u64 = (idx + 1u32).to_u64() * INST_RECORD_SIZE.to_u64()
+    let raw_name: [u8] = buf[off..off + SF2_NAME_LEN]
+    InstrumentHeaderView {
+        index: idx,
+        raw_name,
+        name: trim_nul_end_ws(raw_name),
+        bag_index: load_u16_le(buf, off + 20u64),
+        bag_end: load_u16_le(buf, next_off + 20u64),
+    }
+}
+
+pub fn InstrumentIter.next(mut it: InstrumentIter) -> Option<InstrumentHeaderView> {
+    if it.idx >= it.count {
+        return .None
+    }
+    let out: InstrumentHeaderView = decode_instrument_header(it.buf, it.idx)
+    it.idx += 1u32
+    .Some(out)
+}
+
+/// Zero-allocation iterator over real Sample Headers (`shdr`, excluding `"EOS"`).
+@derive(Copy)
+pub struct SampleHeaderIter {
+    priv buf: [u8]
+    priv idx: u32
+    priv count: u32
+}
+
+@inline(always)
+pub fn SampleHeaderIter.remaining(it: SampleHeaderIter) -> u32 {
+    if it.count >= it.idx { it.count - it.idx } else { 0u32 }
+}
+
+priv fn decode_sample_header_unchecked(buf: [u8], idx: u32) -> SampleHeaderView {
+    let off: u64 = idx.to_u64() * SHDR_RECORD_SIZE.to_u64()
+    let raw_name: [u8] = buf[off..off + SF2_NAME_LEN]
+    let st_raw: u16 = load_u16_le(buf, off + 44u64)
+    let st: SampleLink = match st_raw {
+        0u16 => .None,
+        1u16 => .Mono,
+        2u16 => .Right,
+        4u16 => .Left,
+        8u16 => .Linked,
+        0x8001u16 => .RomMono,
+        0x8002u16 => .RomRight,
+        0x8004u16 => .RomLeft,
+        0x8008u16 => .RomLinked,
+        0x0011u16 => .VorbisMono,
+        0x0012u16 => .VorbisRight,
+        0x0014u16 => .VorbisLeft,
+        0x0018u16 => .VorbisLinked,
+        _ => .None,
+    }
+    SampleHeaderView {
+        index: idx,
+        raw_name,
+        name: trim_nul_end_ws(raw_name),
+        start: load_u32_le(buf, off + 20u64),
+        end: load_u32_le(buf, off + 24u64),
+        start_loop: load_u32_le(buf, off + 28u64),
+        end_loop: load_u32_le(buf, off + 32u64),
+        sample_rate: load_u32_le(buf, off + 36u64),
+        original_pitch: buf[off + 40u64],
+        pitch_correction: load_i8(buf, off + 41u64),
+        sample_link: load_u16_le(buf, off + 42u64),
+        sample_type: st,
+    }
+}
+
+pub fn SampleHeaderIter.next(mut it: SampleHeaderIter) -> Option<SampleHeaderView> {
+    if it.idx >= it.count {
+        return .None
+    }
+    let out: SampleHeaderView = decode_sample_header_unchecked(it.buf, it.idx)
+    it.idx += 1u32
+    .Some(out)
+}
+
+/// Zero-allocation PCM streaming iterator over `smpl` (16-bit LE) and optional `sm24` (8-bit LSB).
+///
+/// Use `next()` / `next_i16()` for 16-bit signed PCM, or `next_i24()` for 24-bit signed PCM
+/// combining `(smpl_i16 << 8) | sm24_u8` (when `sm24` is absent, LSB defaults to `0`).
+@derive(Copy)
+pub struct SamplePcmIter {
+    priv smpl: [u8]
+    priv sm24: [u8]
+    priv has_sm24: bool
+    priv idx: u32
+    priv end: u32
+}
+
+/// Number of sample points remaining in this iterator.
+@inline(always)
+pub fn SamplePcmIter.remaining(it: SamplePcmIter) -> u32 {
+    if it.end >= it.idx { it.end - it.idx } else { 0u32 }
+}
+
+/// Returns `true` if valid 24-bit `sm24` LSB data is attached.
+@inline(always)
+pub fn SamplePcmIter.is_24bit(it: SamplePcmIter) -> bool {
+    it.has_sm24
+}
+
+/// Read the next 16-bit signed PCM sample point from `smpl`.
+@inline(always)
+pub fn SamplePcmIter.next(mut it: SamplePcmIter) -> Option<i16> {
+    if it.idx >= it.end {
+        return .None
+    }
+    let off: u64 = it.idx.to_u64() * 2u64
+    it.idx += 1u32
+    .Some(load_i16_le(it.smpl, off))
+}
+
+/// Alias for `next()` returning 16-bit signed PCM sample points.
+@inline(always)
+pub fn SamplePcmIter.next_i16(mut it: SamplePcmIter) -> Option<i16> {
+    it.next()
+}
+
+/// Read the next 24-bit signed PCM sample point (`i32` in `-8388608..=8388607`),
+/// combining the 16-bit upper word from `smpl` with the 8-bit LSB from `sm24`
+/// (or `0` if `sm24` is absent/inactive per SF2.04 §6.2).
+@inline(always)
+pub fn SamplePcmIter.next_i24(mut it: SamplePcmIter) -> Option<i32> {
+    if it.idx >= it.end {
+        return .None
+    }
+    let cur: u64 = it.idx.to_u64()
+    let hi16: i32 = load_i16_le(it.smpl, cur * 2u64).to_i32()
+    let lsb: i32 = if it.has_sm24 && cur < it.sm24.len() {
+        it.sm24[cur].to_i32()
+    } else {
+        0i32
+    }
+    it.idx += 1u32
+    .Some((hi16 << 8i32) | lsb)
+}
+
+// ---------------------------------------------------------------------------
+// 7. Iterator & Random-Access Constructors on Sf2View (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc iterator over all real presets (excluding `"EOP"`).
+@inline(always)
+pub fn Sf2View.presets(v: Sf2View) -> PresetIter {
+    PresetIter { buf: v.phdr_bytes(), idx: 0u32, count: v.preset_count() }
+}
+
+/// Random-access O(1) lookup of a preset header by index (`0..preset_count()`).
+pub fn Sf2View.preset_at(v: Sf2View, idx: u32) -> Option<PresetHeaderView> {
+    if idx >= v.preset_count() {
+        return .None
+    }
+    .Some(decode_preset_header(v.phdr_bytes(), idx))
+}
+
+/// Zero-alloc lookup of the first preset matching `(bank, preset)`.
+pub fn Sf2View.find_preset(v: Sf2View, bank: u16, preset: u16) -> Option<PresetHeaderView> {
+    let buf: [u8] = v.phdr_bytes()
+    let count: u32 = v.preset_count()
+    let idx: u32 = 0u32
+    while idx < count {
+        let p: PresetHeaderView = decode_preset_header(buf, idx)
+        if p.bank == bank && p.preset == preset {
+            return .Some(p)
+        }
+        idx += 1u32
+    }
+    .None
+}
+
+/// Zero-alloc iterator over the zones of preset `preset_idx`.
+pub fn Sf2View.preset_zones(v: Sf2View, preset_idx: u32) -> ZoneIter {
+    if preset_idx >= v.preset_count() {
+        return ZoneIter {
+            is_preset_zone: true,
+            bag_buf: [],
+            gen_buf: [],
+            mod_buf: [],
+            start_bag: 0u32,
+            idx: 0u32,
+            end: 0u32,
+        }
+    }
+    let p: PresetHeaderView = decode_preset_header(v.phdr_bytes(), preset_idx)
+    ZoneIter {
+        is_preset_zone: true,
+        bag_buf: v.pbag_bytes(),
+        gen_buf: v.pgen_bytes(),
+        mod_buf: v.pmod_bytes(),
+        start_bag: p.bag_index.to_u32(),
+        idx: p.bag_index.to_u32(),
+        end: p.bag_end.to_u32(),
+    }
+}
+
+/// Zero-alloc iterator over all real instruments (excluding `"EOI"`).
+@inline(always)
+pub fn Sf2View.instruments(v: Sf2View) -> InstrumentIter {
+    InstrumentIter { buf: v.inst_bytes(), idx: 0u32, count: v.instrument_count() }
+}
+
+/// Random-access O(1) lookup of an instrument header by index (`0..instrument_count()`).
+pub fn Sf2View.instrument_at(v: Sf2View, idx: u32) -> Option<InstrumentHeaderView> {
+    if idx >= v.instrument_count() {
+        return .None
+    }
+    .Some(decode_instrument_header(v.inst_bytes(), idx))
+}
+
+/// Zero-alloc iterator over the zones of instrument `inst_idx`.
+pub fn Sf2View.instrument_zones(v: Sf2View, inst_idx: u32) -> ZoneIter {
+    if inst_idx >= v.instrument_count() {
+        return ZoneIter {
+            is_preset_zone: false,
+            bag_buf: [],
+            gen_buf: [],
+            mod_buf: [],
+            start_bag: 0u32,
+            idx: 0u32,
+            end: 0u32,
+        }
+    }
+    let inst: InstrumentHeaderView = decode_instrument_header(v.inst_bytes(), inst_idx)
+    ZoneIter {
+        is_preset_zone: false,
+        bag_buf: v.ibag_bytes(),
+        gen_buf: v.igen_bytes(),
+        mod_buf: v.imod_bytes(),
+        start_bag: inst.bag_index.to_u32(),
+        idx: inst.bag_index.to_u32(),
+        end: inst.bag_end.to_u32(),
+    }
+}
+
+/// Zero-alloc iterator over all real sample headers (excluding `"EOS"`).
+@inline(always)
+pub fn Sf2View.sample_headers(v: Sf2View) -> SampleHeaderIter {
+    SampleHeaderIter { buf: v.shdr_bytes(), idx: 0u32, count: v.sample_count() }
+}
+
+/// Random-access O(1) lookup of a sample header by index (`0..sample_count()`).
+pub fn Sf2View.sample_header_at(v: Sf2View, idx: u32) -> Option<SampleHeaderView> {
+    if idx >= v.sample_count() {
+        return .None
+    }
+    .Some(decode_sample_header_unchecked(v.shdr_bytes(), idx))
+}
+
+/// Zero-alloc PCM iterator spanning sample indices `start..end` (clamped to `sample_point_count()`).
+pub fn Sf2View.sample_pcm_range(v: Sf2View, start: u32, end: u32) -> SamplePcmIter {
+    let total: u32 = v.sample_point_count()
+    let clamped_end: u32 = if end <= total { end } else { total }
+    let clamped_start: u32 = if start <= clamped_end { start } else { clamped_end }
+    SamplePcmIter {
+        smpl: v.smpl_bytes(),
+        sm24: v.sm24_bytes(),
+        has_sm24: v.has_valid_sm24(),
+        idx: clamped_start,
+        end: clamped_end,
+    }
+}
+
+/// Zero-alloc PCM iterator for a specific `SampleHeaderView` (`sh.start..sh.end`).
+@inline(always)
+pub fn Sf2View.sample_pcm(v: Sf2View, sh: SampleHeaderView) -> SamplePcmIter {
+    v.sample_pcm_range(sh.start, sh.end)
+}
+
+/// Zero-alloc PCM iterator over the entire `sdta/smpl` (+ optional `sm24`) pool.
+@inline(always)
+pub fn Sf2View.all_pcm(v: Sf2View) -> SamplePcmIter {
+    v.sample_pcm_range(0u32, v.sample_point_count())
+}

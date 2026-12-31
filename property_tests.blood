@@ -1,0 +1,363 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `Sf2View`, `InfoView`, all 7
+/// Hydra/PCM streaming iterators, and `Sf2View.resolve_zones_into`, plus `std.Tape`
+/// round-trip property tests and zero-trap fuzzing on arbitrary and mutated `.sf2` inputs.
+namespace soundfont_sf2
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_full_bank_walk(buf: [u8]) -> u64 fails { Sf2Error } {
+    let v: Sf2View = Sf2View.parse(buf)?
+    let info: InfoView = v.info()?
+
+    let acc: u64 = info.version.major.to_u64()
+        + info.version.minor.to_u64()
+        + info.bank_name().len()
+        + info.sound_engine().len()
+        + v.sample_point_count().to_u64()
+        + v.preset_count().to_u64()
+        + v.instrument_count().to_u64()
+        + v.sample_count().to_u64()
+
+    // Walk all presets, their zones, generators, and modulators
+    let pit: PresetIter = v.presets()
+    loop {
+        let .Some(ph) = pit.next() else { break }
+        acc = acc + ph.bank.to_u64() + ph.preset.to_u64() + ph.name.len() + ph.zone_count().to_u64()
+        let pzit: ZoneIter = v.preset_zones(ph.index)
+        loop {
+            let .Some(pz) = pzit.next() else { break }
+            if pz.is_global() {
+                acc = acc + 1u64
+            }
+            let git: GeneratorIter = pz.generators()
+            loop {
+                let .Some(g) = git.next() else { break }
+                acc = acc + g.gen_oper.to_raw().to_u64() + g.amount.to_raw_u16().to_u64()
+            }
+            let mit: ModulatorIter = pz.modulators()
+            loop {
+                let .Some(m) = mit.next() else { break }
+                acc = acc
+                    + m.src_oper.to_raw().to_u64()
+                    + m.dest_oper.to_raw().to_u64()
+                    + m.amount.to_u16().to_u64()
+                    + m.amt_src_oper.to_raw().to_u64()
+                    + m.trans_oper.to_raw().to_u64()
+            }
+        }
+    }
+
+    // Walk all instruments, their zones, generators, and modulators
+    let iit: InstrumentIter = v.instruments()
+    loop {
+        let .Some(ih) = iit.next() else { break }
+        acc = acc + ih.name.len() + ih.bag_index.to_u64()
+        let izit: ZoneIter = v.instrument_zones(ih.index)
+        loop {
+            let .Some(iz) = izit.next() else { break }
+            let git: GeneratorIter = iz.generators()
+            loop {
+                let .Some(g) = git.next() else { break }
+                acc = acc + g.gen_oper.to_raw().to_u64() + g.amount.to_raw_u16().to_u64()
+            }
+            let mit: ModulatorIter = iz.modulators()
+            loop {
+                let .Some(m) = mit.next() else { break }
+                acc = acc + m.src_oper.to_raw().to_u64() + m.amount.to_u16().to_u64()
+            }
+        }
+    }
+
+    // Walk all sample headers and stream both 16-bit and 24-bit PCM samples
+    let sit: SampleHeaderIter = v.sample_headers()
+    loop {
+        let .Some(sh) = sit.next() else { break }
+        acc = acc
+            + sh.name.len()
+            + sh.start.to_u64()
+            + sh.end.to_u64()
+            + sh.start_loop.to_u64()
+            + sh.end_loop.to_u64()
+            + sh.sample_rate.to_u64()
+            + sh.original_pitch.to_u64()
+            + sh.sample_type.to_raw().to_u64()
+        let pcm16: SamplePcmIter = v.sample_pcm(sh)
+        loop {
+            let .Some(s) = pcm16.next_i16() else { break }
+            acc = acc + s.to_u16().to_u64()
+        }
+        let pcm24: SamplePcmIter = v.sample_pcm(sh)
+        loop {
+            let .Some(s24) = pcm24.next_i24() else { break }
+            acc = acc + s24.to_u32().to_u64()
+        }
+    }
+
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_resolve_query(buf: [u8], bank: u16, preset: u16, key: u8, vel: u8) -> u64 fails { Sf2Error } {
+    let v: Sf2View = Sf2View.parse(buf)?
+    let out: [ResolvedZone; 8] = [ResolvedZone.empty(); 8]
+    let n: u64 = v.resolve_zones_into(bank, preset, key, vel, mut out)?
+    let acc: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        acc = acc
+            + out[i].sample_index.to_u64()
+            + out[i].get(.InitialFilterFc).to_u32().to_u64()
+            + out[i].get(.AttackVolEnv).to_u32().to_u64()
+            + out[i].get(.Pan).to_u32().to_u64()
+        i += 1u64
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_error_path(buf: [u8]) -> bool {
+    let r: Result<Sf2View, Sf2Error> = try { Sf2View.parse(buf)? }
+    match r {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+test "budget_zero_alloc_sf2_view_all_iterators_and_resolver" {
+    let w: Sf2Writer = Sf2Writer.new_v204("ZeroAlloc Bank")
+    w.set_engineers("Blood")
+    w.set_copyright("MIT")
+    let pcm: [i16; 12] = [0i16, 500i16, 1000i16, 1500i16, 1000i16, 500i16, 0i16, -500i16, -1000i16, -1500i16, -1000i16, -500i16]
+    let lsb: [u8; 12] = [0u8, 17u8, 34u8, 51u8, 68u8, 85u8, 102u8, 119u8, 136u8, 153u8, 170u8, 187u8]
+    let s0: u16 = w.add_sample_24("Wave0", pcm, lsb, 1u32, 10u32, 44100u32, 60u8, 0i8, 0u16, .Mono)?
+    let i0: u16 = w.add_instrument("Inst0")?
+    w.add_instrument_global_zone(i0, [Generator.i16(.InitialFilterFc, 9000i16)], [default_mod_vel_to_filter()])?
+    w.add_instrument_zone(i0, s0, [Generator.key_range(0u8, 127u8), Generator.i16(.Pan, -100i16)], [default_mod_cc1_to_vibrato()])?
+    let p0: u16 = w.add_preset("Preset0", 0u16, 0u16)?
+    w.add_preset_global_zone(p0, [Generator.i16(.InitialFilterFc, 500i16)], [default_mod_cc10_to_pan()])?
+    w.add_preset_zone(p0, i0, [Generator.i16(.Pan, 50i16)], [])?
+
+    let raw: Vec<u8> = w.finish()?
+
+    let walk_sum: u64 = zero_alloc_full_bank_walk(raw.view_of())?
+    assert walk_sum != 0u64
+
+    let q_sum: u64 = zero_alloc_resolve_query(raw.view_of(), 0u16, 0u16, 60u8, 100u8)?
+    assert q_sum != 0u64
+
+    // Corrupted inputs also incur 0 heap allocations
+    assert zero_alloc_error_path([])
+    assert zero_alloc_error_path([0x52u8, 0x49u8, 0x46u8, 0x46u8, 4u8, 0u8, 0u8, 0u8, 0x57u8, 0x41u8, 0x56u8, 0x45u8])
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Round-Trip Property Tests
+// ---------------------------------------------------------------------------
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "property_roundtrip_sf2_writer_and_resolver_parity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let is_24bit: bool = t.pick(2u64) == 1u64
+        let w: Sf2Writer = if is_24bit { Sf2Writer.new_v204("PropBank24") } else { Sf2Writer.new("PropBank16") }
+
+        let num_samples: u64 = 1u64 + t.pick(4u64)
+        let expected_first_pcm: Vec<i16> = Vec.with_capacity<i16>(num_samples)
+        let expected_first_lsb: Vec<u8> = Vec.with_capacity<u8>(num_samples)
+
+        let si: u64 = 0u64
+        while si < num_samples {
+            let slen: u64 = 4u64 + t.pick(24u64)
+            let pcm: Vec<i16> = Vec.with_capacity<i16>(slen)
+            let lsb: Vec<u8> = Vec.with_capacity<u8>(slen)
+            let k: u64 = 0u64
+            while k < slen {
+                pcm.push(t.pick(65536u64).to_u16().to_i16())
+                lsb.push(t.pick(256u64).to_u8())
+                k += 1u64
+            }
+            expected_first_pcm.push(pcm[0u64])
+            expected_first_lsb.push(lsb[0u64])
+            let lstart: u32 = t.pick(slen).to_u32()
+            let lend: u32 = lstart + t.pick(slen - lstart.to_u64() + 1u64).to_u32()
+            let sr: u32 = if t.pick(2u64) == 0u64 { 44100u32 } else { 48000u32 }
+            let orig_pitch: u8 = t.pick(128u64).to_u8()
+            let corr: i8 = (t.pick(101u64).to_i32() - 50i32).to_i8()
+
+            if is_24bit {
+                let _ = w.add_sample_24("Smp", pcm.view_of(), lsb.view_of(), lstart, lend, sr, orig_pitch, corr, 0u16, .Mono)?
+            } else {
+                let _ = w.add_sample("Smp", pcm.view_of(), lstart, lend, sr, orig_pitch, corr, 0u16, .Mono)?
+            }
+            si += 1u64
+        }
+
+        let i0: u16 = w.add_instrument("PropInst")?
+        let g_fc: i16 = (2000i32 + t.pick(10000u64).to_i32()).to_i16()
+        if t.pick(2u64) == 1u64 {
+            w.add_instrument_global_zone(
+                i0,
+                [Generator.i16(.InitialFilterFc, g_fc)],
+                [default_mod_vel_to_attenuation()],
+            )?
+        }
+
+        let zi: u64 = 0u64
+        while zi < num_samples {
+            let k_lo: u8 = t.pick(64u64).to_u8()
+            let k_hi: u8 = k_lo + t.pick((127u8 - k_lo).to_u64() + 1u64).to_u8()
+            let v_lo: u8 = t.pick(64u64).to_u8()
+            let v_hi: u8 = v_lo + t.pick((127u8 - v_lo).to_u64() + 1u64).to_u8()
+            let pan: i16 = (t.pick(1001u64).to_i32() - 500i32).to_i16()
+            w.add_instrument_zone(
+                i0,
+                zi.to_u16(),
+                [
+                    Generator.key_range(k_lo, k_hi),
+                    Generator.vel_range(v_lo, v_hi),
+                    Generator.i16(.Pan, pan),
+                ],
+                [],
+            )?
+            zi += 1u64
+        }
+
+        let bank: u16 = t.pick(4u64).to_u16()
+        let prog: u16 = t.pick(16u64).to_u16()
+        let p0: u16 = w.add_preset("PropPreset", bank, prog)?
+        let p_delta_fc: i16 = (t.pick(2001u64).to_i32() - 1000i32).to_i16()
+        if t.pick(2u64) == 1u64 {
+            w.add_preset_global_zone(p0, [Generator.i16(.InitialFilterFc, p_delta_fc)], [])?
+        }
+        w.add_preset_zone(p0, i0, [Generator.key_range(0u8, 127u8), Generator.vel_range(0u8, 127u8)], [])?
+
+        let raw: Vec<u8> = w.finish()?
+
+        // Zero-alloc parse & walk must succeed with 0 heap allocations
+        let walk: u64 = zero_alloc_full_bank_walk(raw.view_of())?
+        assert walk != 0u64
+
+        let v: Sf2View = Sf2View.parse(raw.view_of())?
+        assert v.sample_count().to_u64() == num_samples
+        assert v.has_valid_sm24() == is_24bit
+
+        // Check sample 0 PCM round-trip
+        let sit: SampleHeaderIter = v.sample_headers()
+        let check_i: u64 = 0u64
+        loop {
+            let .Some(sh) = sit.next() else { break }
+            let pcm_it: SamplePcmIter = v.sample_pcm(sh)
+            let .Some(first16) = pcm_it.next_i16() else { assert false; return }
+            assert first16 == expected_first_pcm[check_i]
+            if is_24bit {
+                let pcm24_it: SamplePcmIter = v.sample_pcm(sh)
+                let .Some(first24) = pcm24_it.next_i24() else { assert false; return }
+                let exp24: i32 = (expected_first_pcm[check_i].to_i32() << 8i32) | expected_first_lsb[check_i].to_i32()
+                assert first24 == exp24
+            }
+            check_i += 1u64
+        }
+
+        // Owned SoundFont.resolve_zones vs zero-alloc Sf2View.resolve_zones_into exact parity
+        let sf: SoundFont = SoundFont.from_view(v)?
+        let qk: u8 = t.pick(128u64).to_u8()
+        let qv: u8 = t.pick(128u64).to_u8()
+        let owned_z: Vec<ResolvedZone> = sf.resolve_zones(bank, prog, qk, qv)?
+        let stack_z: [ResolvedZone; 8] = [ResolvedZone.empty(); 8]
+        let zero_n: u64 = v.resolve_zones_into(bank, prog, qk, qv, mut stack_z)?
+        assert zero_n == owned_z.len()
+        let ri: u64 = 0u64
+        while ri < zero_n {
+            assert stack_z[ri] == owned_z[ri]
+            ri += 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzzing (Arbitrary Bytes + Mutated & Truncated Valid SF2)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fuzz_exercise_sf2(buf: [u8]) -> u64 {
+    let r1: Result<u64, Sf2Error> = try { zero_alloc_full_bank_walk(buf)? }
+    let a: u64 = match r1 {
+        .Ok(v) => v,
+        .Err(_) => 0u64,
+    }
+    let r2: Result<Sf2View, Sf2Error> = try { Sf2View.parse_lenient(buf)? }
+    let b: u64 = match r2 {
+        .Ok(v) => {
+            let out: [ResolvedZone; 4] = [ResolvedZone.empty(); 4]
+            let rq: Result<u64, Sf2Error> = try { v.resolve_zones_into(0u16, 0u16, 60u8, 100u8, mut out)? }
+            match rq {
+                .Ok(n) => n,
+                .Err(_) => v.preset_count().to_u64(),
+            }
+        }
+        .Err(_) => 0u64,
+    }
+    a + b
+}
+
+test "fuzz_sf2_arbitrary_mutated_and_truncated_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let w: Sf2Writer = Sf2Writer.new_v204("FuzzBase")
+    let s0: u16 = w.add_sample_24(
+        "F0",
+        [100i16, -200i16, 300i16, -400i16],
+        [1u8, 2u8, 3u8, 4u8],
+        0u32,
+        4u32,
+        44100u32,
+        60u8,
+        0i8,
+        0u16,
+        .Mono,
+    )?
+    let i0: u16 = w.add_instrument("FI")?
+    w.add_instrument_global_zone(i0, [Generator.i16(.InitialFilterFc, 5000i16)], [default_mod_vel_to_filter()])?
+    w.add_instrument_zone(i0, s0, [Generator.key_range(0u8, 127u8)], [])?
+    let p0: u16 = w.add_preset("FP", 0u16, 0u16)?
+    w.add_preset_zone(p0, i0, [], [default_mod_cc10_to_pan()])?
+    let base: Vec<u8> = w.finish()?
+
+    // Prefix truncation sweep across key offsets
+    let tr_step: u64 = 0u64
+    while tr_step < base.len() {
+        let _ = fuzz_exercise_sf2(base.view_of()[0u64..tr_step])
+        tr_step += 17u64
+    }
+
+    // Random arbitrary & mutated inputs
+    for _ in 0u64..48u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 260u64)
+        let _ = fuzz_exercise_sf2(raw.view_of())
+
+        let m: Vec<u8> = base.clone()
+        let flips: u64 = 1u64 + t.pick(8u64)
+        let fi: u64 = 0u64
+        while fi < flips {
+            let pos: u64 = t.pick(m.len())
+            m[pos] = t.pick(256u64).to_u8()
+            fi += 1u64
+        }
+        let cut: u64 = t.pick(m.len() + 1u64)
+        let _ = fuzz_exercise_sf2(m.view_of()[0u64..cut])
+    }
+}

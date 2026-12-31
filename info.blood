@@ -1,0 +1,338 @@
+/// SoundFont 2.01 / 2.04 `LIST(INFO)` metadata sub-chunk parser (`InfoView` zero-alloc,
+/// `SoundFontVersion`, and owned `Info`).
+///
+/// Supports all 11 standard SF2 §5 `INFO` sub-chunks: `ifil`, `isng`, `INAM`, `irom`,
+/// `iver`, `ICRD`, `IENG`, `IPRD`, `ICOP`, `ICMT`, and `ISFT`, with zero-copy NUL trimming.
+namespace soundfont_sf2
+
+/// SoundFont RIFF format or Sound ROM version tag (`ifil` / `iver`, 4 bytes LE).
+@derive(Copy, Eq, Show)
+pub struct SoundFontVersion {
+    /// Major version number (e.g., `2`).
+    pub major: u16
+    /// Minor version number (e.g., `1` for 2.01, `4` for 2.04).
+    pub minor: u16
+}
+
+/// Canonical SoundFont 2.01 version (`major = 2, minor = 1`).
+@inline(always)
+pub fn SoundFontVersion.v201() -> SoundFontVersion {
+    SoundFontVersion { major: 2u16, minor: 1u16 }
+}
+
+/// Canonical SoundFont 2.04 version (`major = 2, minor = 4`, supports 24-bit `sm24`).
+@inline(always)
+pub fn SoundFontVersion.v204() -> SoundFontVersion {
+    SoundFontVersion { major: 2u16, minor: 4u16 }
+}
+
+/// Returns `true` if this version is SoundFont 2.04 or newer (enables `sm24` per SF2.04 §6.2).
+@inline(always)
+pub fn SoundFontVersion.supports_24bit(v: SoundFontVersion) -> bool {
+    v.major > 2u16 || (v.major == 2u16 && v.minor >= 4u16)
+}
+
+/// Zero-copy span inside a byte buffer (`offset` and `len` in bytes).
+@derive(Copy, Eq, Show)
+pub struct ByteSpan {
+    pub offset: u32
+    pub len: u32
+}
+
+/// Empty span at offset 0.
+@inline(always)
+pub fn ByteSpan.empty() -> ByteSpan {
+    ByteSpan { offset: 0u32, len: 0u32 }
+}
+
+/// Extract the raw byte slice denoted by this span from `buf`.
+@inline(always)
+pub fn ByteSpan.slice(s: ByteSpan, buf: [u8]) -> [u8] {
+    let start: u64 = s.offset.to_u64()
+    let end: u64 = start + s.len.to_u64()
+    buf[start..end]
+}
+
+/// Zero-allocation view over all 11 `LIST(INFO)` metadata sub-chunks (SF2 §5).
+///
+/// All text fields are returned as NUL-terminated `[u8]` slices directly borrowing the
+/// caller's SoundFont buffer with 0 heap allocations.
+@derive(Copy)
+pub struct InfoView {
+    priv buf: [u8]
+    /// Mandatory SoundFont specification version (`ifil`).
+    pub version: SoundFontVersion
+    /// Optional Sound ROM version (`iver`).
+    pub rom_version: Option<SoundFontVersion>
+    priv isng_span: ByteSpan
+    priv has_isng: bool
+    priv inam_span: ByteSpan
+    priv has_inam: bool
+    priv irom_span: ByteSpan
+    priv has_irom: bool
+    priv icrd_span: ByteSpan
+    priv has_icrd: bool
+    priv ieng_span: ByteSpan
+    priv has_ieng: bool
+    priv iprd_span: ByteSpan
+    priv has_iprd: bool
+    priv icop_span: ByteSpan
+    priv has_icop: bool
+    priv icmt_span: ByteSpan
+    priv has_icmt: bool
+    priv isft_span: ByteSpan
+    priv has_isft: bool
+}
+
+/// Parse a `LIST(INFO)` payload (bytes immediately following the `"INFO"` form tag) with
+/// 0 heap allocations.
+pub fn InfoView.parse(info_payload: [u8], base_offset: u64, strict_unknown: bool) -> InfoView fails { Sf2Error } {
+    let n: u64 = info_payload.len()
+    let pos: u64 = 0u64
+
+    let has_version: bool = false
+    let version: SoundFontVersion = SoundFontVersion { major: 0u16, minor: 0u16 }
+    let rom_version: Option<SoundFontVersion> = .None
+
+    let isng_span: ByteSpan = ByteSpan.empty()
+    let has_isng: bool = false
+    let inam_span: ByteSpan = ByteSpan.empty()
+    let has_inam: bool = false
+    let irom_span: ByteSpan = ByteSpan.empty()
+    let has_irom: bool = false
+    let icrd_span: ByteSpan = ByteSpan.empty()
+    let has_icrd: bool = false
+    let ieng_span: ByteSpan = ByteSpan.empty()
+    let has_ieng: bool = false
+    let iprd_span: ByteSpan = ByteSpan.empty()
+    let has_iprd: bool = false
+    let icop_span: ByteSpan = ByteSpan.empty()
+    let has_icop: bool = false
+    let icmt_span: ByteSpan = ByteSpan.empty()
+    let has_icmt: bool = false
+    let isft_span: ByteSpan = ByteSpan.empty()
+    let has_isft: bool = false
+
+    while pos < n {
+        if n - pos < 8u64 {
+            fail .Truncated { needed: 8u64, available: n - pos }
+        }
+        let fourcc: u32 = load_fourcc(info_payload, pos)
+        let sz: u32 = load_u32_le(info_payload, pos + 4u64)
+        let sz64: u64 = sz.to_u64()
+        let payload_pos: u64 = pos + 8u64
+        if sz64 > n - payload_pos {
+            fail .InvalidChunkSize { offset: base_offset + pos, size: sz }
+        }
+        let span: ByteSpan = ByteSpan { offset: payload_pos.to_u32(), len: sz }
+
+        if fourcc == FOURCC_IFIL {
+            if sz != 4u32 {
+                fail .InvalidVersionChunkSize { size: sz }
+            }
+            version = SoundFontVersion {
+                major: load_u16_le(info_payload, payload_pos),
+                minor: load_u16_le(info_payload, payload_pos + 2u64),
+            }
+            has_version = true
+        } else if fourcc == FOURCC_IVER {
+            if sz != 4u32 {
+                fail .InvalidVersionChunkSize { size: sz }
+            }
+            rom_version = .Some(SoundFontVersion {
+                major: load_u16_le(info_payload, payload_pos),
+                minor: load_u16_le(info_payload, payload_pos + 2u64),
+            })
+        } else if fourcc == FOURCC_ISNG {
+            isng_span = span
+            has_isng = true
+        } else if fourcc == FOURCC_INAM {
+            inam_span = span
+            has_inam = true
+        } else if fourcc == FOURCC_IROM {
+            irom_span = span
+            has_irom = true
+        } else if fourcc == FOURCC_ICRD {
+            icrd_span = span
+            has_icrd = true
+        } else if fourcc == FOURCC_IENG {
+            ieng_span = span
+            has_ieng = true
+        } else if fourcc == FOURCC_IPRD {
+            iprd_span = span
+            has_iprd = true
+        } else if fourcc == FOURCC_ICOP {
+            icop_span = span
+            has_icop = true
+        } else if fourcc == FOURCC_ICMT {
+            icmt_span = span
+            has_icmt = true
+        } else if fourcc == FOURCC_ISFT {
+            isft_span = span
+            has_isft = true
+        } else if strict_unknown {
+            fail .UnexpectedChunk { offset: base_offset + pos, fourcc }
+        }
+
+        // RIFF word-alignment: odd chunk sizes are followed by 1 pad byte
+        let padded: u64 = sz64 + (sz64 & 1u64)
+        let next_pos: u64 = payload_pos + padded
+        if next_pos > n {
+            // Allow omitted trailing pad byte on the very last sub-chunk if at container end
+            if payload_pos + sz64 == n {
+                pos = n
+            } else {
+                fail .InvalidChunkSize { offset: base_offset + pos, size: sz }
+            }
+        } else {
+            pos = next_pos
+        }
+    }
+
+    if !has_version {
+        fail .MissingVersionChunk
+    }
+
+    InfoView {
+        buf: info_payload,
+        version,
+        rom_version,
+        isng_span,
+        has_isng,
+        inam_span,
+        has_inam,
+        irom_span,
+        has_irom,
+        icrd_span,
+        has_icrd,
+        ieng_span,
+        has_ieng,
+        iprd_span,
+        has_iprd,
+        icop_span,
+        has_icop,
+        icmt_span,
+        has_icmt,
+        isft_span,
+        has_isft,
+    }
+}
+
+/// Target sound engine (`isng`, NUL-trimmed zero-copy; empty slice if absent).
+@inline(always)
+pub fn InfoView.sound_engine(v: InfoView) -> [u8] {
+    if v.has_isng { trim_nul(v.isng_span.slice(v.buf)) } else { [] }
+}
+
+/// SoundFont bank name (`INAM`, NUL-trimmed zero-copy; empty slice if absent).
+@inline(always)
+pub fn InfoView.bank_name(v: InfoView) -> [u8] {
+    if v.has_inam { trim_nul(v.inam_span.slice(v.buf)) } else { [] }
+}
+
+/// Optional Sound ROM name (`irom`, NUL-trimmed zero-copy).
+@inline(always)
+pub fn InfoView.rom_name(v: InfoView) -> Option<[u8]> {
+    if v.has_irom { .Some(trim_nul(v.irom_span.slice(v.buf))) } else { .None }
+}
+
+/// Optional date of creation (`ICRD`, NUL-trimmed zero-copy).
+@inline(always)
+pub fn InfoView.creation_date(v: InfoView) -> Option<[u8]> {
+    if v.has_icrd { .Some(trim_nul(v.icrd_span.slice(v.buf))) } else { .None }
+}
+
+/// Optional sound designers / engineers (`IENG`, NUL-trimmed zero-copy).
+@inline(always)
+pub fn InfoView.engineers(v: InfoView) -> Option<[u8]> {
+    if v.has_ieng { .Some(trim_nul(v.ieng_span.slice(v.buf))) } else { .None }
+}
+
+/// Optional intended product (`IPRD`, NUL-trimmed zero-copy).
+@inline(always)
+pub fn InfoView.product(v: InfoView) -> Option<[u8]> {
+    if v.has_iprd { .Some(trim_nul(v.iprd_span.slice(v.buf))) } else { .None }
+}
+
+/// Optional copyright message (`ICOP`, NUL-trimmed zero-copy).
+@inline(always)
+pub fn InfoView.copyright(v: InfoView) -> Option<[u8]> {
+    if v.has_icop { .Some(trim_nul(v.icop_span.slice(v.buf))) } else { .None }
+}
+
+/// Optional comments (`ICMT`, NUL-trimmed zero-copy).
+@inline(always)
+pub fn InfoView.comments(v: InfoView) -> Option<[u8]> {
+    if v.has_icmt { .Some(trim_nul(v.icmt_span.slice(v.buf))) } else { .None }
+}
+
+/// Optional SoundFont authoring tools (`ISFT`, NUL-trimmed zero-copy).
+@inline(always)
+pub fn InfoView.software(v: InfoView) -> Option<[u8]> {
+    if v.has_isft { .Some(trim_nul(v.isft_span.slice(v.buf))) } else { .None }
+}
+
+/// Returns `true` if `isng` sub-chunk was present in `INFO`.
+@inline(always)
+pub fn InfoView.has_sound_engine(v: InfoView) -> bool {
+    v.has_isng
+}
+
+/// Returns `true` if `INAM` sub-chunk was present in `INFO`.
+@inline(always)
+pub fn InfoView.has_bank_name(v: InfoView) -> bool {
+    v.has_inam
+}
+
+/// Owned `INFO` metadata block decoded to UTF-8 strings.
+pub struct Info {
+    pub version: SoundFontVersion
+    pub sound_engine: str
+    pub bank_name: str
+    pub rom_name: Option<str>
+    pub rom_version: Option<SoundFontVersion>
+    pub creation_date: Option<str>
+    pub engineers: Option<str>
+    pub product: Option<str>
+    pub copyright: Option<str>
+    pub comments: Option<str>
+    pub software: Option<str>
+}
+
+/// Convert a zero-alloc `InfoView` into an owned `Info`.
+pub fn InfoView.to_owned(v: InfoView) -> Info {
+    Info {
+        version: v.version,
+        sound_engine: decode_sf2_str(v.sound_engine()),
+        bank_name: decode_sf2_str(v.bank_name()),
+        rom_name: match v.rom_name() {
+            .Some(b) => .Some(decode_sf2_str(b)),
+            .None => .None,
+        },
+        rom_version: v.rom_version,
+        creation_date: match v.creation_date() {
+            .Some(b) => .Some(decode_sf2_str(b)),
+            .None => .None,
+        },
+        engineers: match v.engineers() {
+            .Some(b) => .Some(decode_sf2_str(b)),
+            .None => .None,
+        },
+        product: match v.product() {
+            .Some(b) => .Some(decode_sf2_str(b)),
+            .None => .None,
+        },
+        copyright: match v.copyright() {
+            .Some(b) => .Some(decode_sf2_str(b)),
+            .None => .None,
+        },
+        comments: match v.comments() {
+            .Some(b) => .Some(decode_sf2_str(b)),
+            .None => .None,
+        },
+        software: match v.software() {
+            .Some(b) => .Some(decode_sf2_str(b)),
+            .None => .None,
+        },
+    }
+}
