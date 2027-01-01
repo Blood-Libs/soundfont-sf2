@@ -1,0 +1,27 @@
+# soundfont-sf2 (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc Creative Labs SoundFont 2.01/2.04 (.sf2 RIFF sfbk) synthesizer bank codec: INFO, sdta 16/24-bit PCM, all 9 pdta Hydra chunks, zone resolver & Sf2Writer
+
+- Version: v0.1.0
+- Package name: soundfont_sf2
+- Install: `blood pkg add github:Blood-Libs/soundfont-sf2@v0.1.0 --name soundfont_sf2`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Media, 3D & Graphics
+- Repository: https://github.com/Blood-Libs/soundfont-sf2
+- Docs: https://blood-libs.github.io/soundfont-sf2/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.094 ms vs Rust 0.120 ms (1.27x Rust/Blood)
+- WASM32: Blood 0.096 ms vs Rust 0.124 ms
+- Native ELF: Blood 165.8 KiB vs Rust 339.9 KiB (-51%)
+- Peak RSS: Blood 1876 KiB vs Rust 2232 KiB (-16%)
+
+## Modules (6 source files, 5959 LOC, 16 pub fn)
+- `bank.blood` (739 LOC, 0 pub fn, 10 pub types)
+- `error.blood` (269 LOC, 11 pub fn, 39 pub types)
+- `hydra.blood` (1737 LOC, 5 pub fn, 25 pub types)
+- `info.blood` (338 LOC, 0 pub fn, 4 pub types)
+- `riff.blood` (532 LOC, 0 pub fn, 4 pub types)
+- `writer.blood` (789 LOC, 0 pub fn, 1 pub types)
